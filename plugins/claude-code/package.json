@@ -5,7 +5,7 @@
   "bugs": {
     "url": "https://github.com/PedroHenriqueNS/context-mode-plus/issues"
   },
-  "description": "Context window saver for 10 coding agents. Local and free: sandboxed code execution, FTS5 search, session continuity.",
+  "description": "Context window saver for 11 coding agents. Local and free: sandboxed code execution, FTS5 search, session continuity.",
   "engines": {
     "node": ">=24.15.0"
   },
@@ -16,6 +16,7 @@
   "files": [
     ".claude-plugin",
     ".codex-plugin",
+    ".omp-plugin",
     ".zcode-plugin",
     "LICENSE",
     "README.md",
@@ -27,6 +28,7 @@
     "gemini-extension.json",
     "hook.mjs",
     "hooks",
+    "omp",
     "opencode",
     "pi",
     "qwen-extension.json",
@@ -47,6 +49,7 @@
     "pi",
     "kiro",
     "zcode",
+    "omp",
     "mcp",
     "context-window",
     "sandbox",
@@ -56,6 +59,11 @@
   "license": "Elastic-2.0",
   "main": "./opencode/plugin.js",
   "name": "context-mode",
+  "omp": {
+    "extensions": [
+      "./omp/index.js"
+    ]
+  },
   "pi": {
     "extensions": [
       "./pi/index.js"
@@ -69,5 +77,5 @@
     "url": "git+https://github.com/PedroHenriqueNS/context-mode-plus.git"
   },
   "type": "module",
-  "version": "2.1.7-plus.1"
+  "version": "2.2.23-plus.1"
 }
