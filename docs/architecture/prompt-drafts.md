@@ -130,7 +130,7 @@ Tool: {prefix}ctx_index, then {prefix}ctx_search
 
 <!-- id: deny-read -->
 ```text
-context-mode: {size}-byte file, over the one-read limit. Run ctx_execute(language, code, file="{path}") and print only the answer.
+context-mode: {size} B file, over the one-read limit. Call ctx_execute({language:"shell",code:"cat \"$CTX_FILE\"",file:"{path}"})
 ```
 
 <!-- id: hint-bash -->
@@ -157,6 +157,11 @@ context-mode: tools of other MCP servers can return large payloads in full. For 
 ```text
 context-mode: This command sends its body into the conversation.
 Run the command on the line above with Bash instead. It runs the same command in the same folder, indexes the full output and prints only the part that matches your intent, with the same exit code.
+```
+
+<!-- id: subagent-handle -->
+```text
+The full output (18892 B) is stored as s1; above is the best-matching part. Read the file with offset and limit for other lines.
 ```
 
 ## Changes

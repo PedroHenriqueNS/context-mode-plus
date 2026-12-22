@@ -13,6 +13,8 @@ export interface CanonicalHookEvent {
   cwd: string;
   agentId?: string;        // subagent marker; presence = subagent (Q23)
   agentType?: string;      // selects tool-set row only
+  agentTools?: string[];   // in-process hosts (OpenCode 2): the agent's tool set read at spawn time (ADR-0016 l.23, #1348)
+  ctxTools?: false;        // in-process hosts (Pi, OMP): the host did not take ROUTE_TOOLS, so no replace or redirect (#1558)
   source?: "startup" | "resume" | "clear" | "compact"; // SessionStart
   prompt?: string;         // UserPromptSubmit
   tool?: ToolCall;         // Pre/PostToolUse
@@ -37,11 +39,13 @@ export type Decision =
   | { kind: "allow" }
   | { kind: "hint"; text: string; onceKey: string }
   | { kind: "deny"; reason: string; rewritten?: string }       // ADR-0008: reason carries the rewrite; never allow+updatedInput (Q3)
+  | { kind: "ask"; reason: string }                             // D-1465-CC-ASK-1: the user's permissions.ask rule, Claude Code only
   | { kind: "replace"; output: string };                        // case C, PostToolUse updatedToolOutput (ADR-0016)
 
-// native shape produced by adapter.encode; stderr is set only by the kiro encode (exit 2 returns STDERR to the agent,
-// Kiro CLI 2.x reference; D-HF-KIRO-SHELL-1).
-export interface HookOutput { stdout: string; stderr?: string; exitCode: 0 | 2; }
+// native shape produced by adapter.encode; stderr is set by the kiro encode (exit 2 returns STDERR to the agent,
+// Kiro CLI 2.x reference; D-HF-KIRO-SHELL-1) and by an in-process hook failure, with its error label (D-1477-INPROC-STDERR-1):
+// the entry shows that line through the host's own channel, and hook.ts prints it when the hook runs as a subprocess.
+export interface HookOutput { stdout: string; stderr?: string; exitCode: 0 | 2; label?: string; }
 
 export type EventKind = "prompt" | "edit" | "cmd" | "toolerr" | "index" | "cost" | "decision"; // ADR-0009 §1 + GP10 + DECISIONS-r6 D3
 export interface JournalRow {
@@ -49,8 +53,15 @@ export interface JournalRow {
   kind: EventKind; tool: string | null; key: string | null; path: string | null;
   ok: 0 | 1; exit_code: number | null; bytes: number; body: string; turn: number;
   sandbox_bytes: number; returned_bytes: number; created_at: number; accessed_at: number;
+  subagent?: string | null; // D-1437-STATS-ROW-1: subagent type of a host call (NULL = main session); agent stays the host id
+  call_id?: string | null; // D-1440-CC-SUBAGENT-1: the host's call id of an own ctx_* call (Claude Code tool_use_id), so its hook can name the subagent
 }
 export type NewJournalRow = Omit<JournalRow, "seq" | "created_at" | "accessed_at">;
+/**
+ * #1457: the journal fields the state block reads (renderState, buildCandidates). A JournalRow is one; readStateRows
+ * gives rows with only these fields, and key, tool and body only where the block uses them (D-1457-LEAN-READ-2).
+ */
+export type StateRow = Pick<JournalRow, "seq" | "session_id" | "kind" | "tool" | "key" | "path" | "ok" | "body" | "turn">;
 
 export interface ProjectContext {
   projectKey: string;      // sha256(git common dir realpath) hex, first 16 chars
@@ -63,13 +74,14 @@ export interface ProjectContext {
 }
 export type ProjectSourceKind = "env:CLAUDE_PROJECT_DIR" | "arg:--agent+cwd" | "arg:workspaceFolder" | "spawn-cwd" | "pi:ctx.cwd";
 
-export interface ToolContext { project: ProjectContext; sessionId: string; turn: number; signal: AbortSignal; clientInfo?: { name: string; version: string }; protocolVersion: string; piCwd?: string; hostPermission?: HostPermission; } // piCwd: Pi ctx.cwd (D-R38-PI-D7-1); hostPermission: D-1331-OC-PERM-1
+export interface ToolContext { project: ProjectContext; sessionId: string; turn: number; signal: AbortSignal; clientInfo?: { name: string; version: string }; protocolVersion: string; piCwd?: string; hostPermission?: HostPermission; agent?: AgentId; hostRoots?: readonly string[]; callId?: string; hostMajor?: number; } // hostMajor: the host major version the in-process entry knows from the loader that called it, OpenCode server = 1, setup = 2 (D-1482-OC1-UPDATE-1); callId: the host's id of this call (D-1440-CC-SUBAGENT-1); hostRoots: folders the host granted this call besides the project (D-1398-HOST-ROOTS-1); piCwd: Pi ctx.cwd (D-R38-PI-D7-1); hostPermission: D-1331-OC-PERM-1; agent: the --agent id, so ctx_doctor answers when project throws (D-1410-DOCTOR-NO-PROJECT-1)
 /** D-1331-OC-PERM-1: "wired" = the host permission check runs before each ctx_* tool; "missing" = the host build has no plugin permission API. */
 export type HostPermission = "wired" | "missing";
 // DEVIATIONS D-M2-2: the handler supplies the journal facts only it knows; the server stays the one
 // write path and uses the D-M1-T10-1 defaults when `journal` is absent.
 export interface JournalFacts { kind: EventKind; key: string | null; path: string | null; exit_code: number | null; }
-export interface ToolReply { text: string; isError: boolean; sandboxBytes: number; journal?: JournalFacts; }
+// outsideRoot: the reply refused a path outside the project and hostRoots, so the server may ask the host for its roots (D-1398-HOST-ROOTS-1).
+export interface ToolReply { text: string; isError: boolean; sandboxBytes: number; journal?: JournalFacts; outsideRoot?: true; }
 export interface ToolDef<I> { name: string; description: string; schema: import("zod").ZodType<I>; readOnly: boolean; alwaysLoad: boolean; handler(input: I, ctx: ToolContext): Promise<ToolReply>; }
 
 // ADR-0020: "package" = file inside the installed package dir; "home-file"/"home-dir" = path under HOME;
@@ -166,6 +178,7 @@ export interface SimpleCommand {
   pipesOut?: true;             // D-CDX-CAT-1: stdout feeds the next pipeline command (set only when true)
   insideConstruct?: string;    // DECISIONS-r9 P1: "case", or the function's name
   wrappedBy?: string[];        // impl/08 §3.1: unwrapped wrappers, outermost first
+  wrapperLevels?: string[];    // D-SEC-WRAP-1: the words at each peeled wrapper, outermost first (set only when peeled)
 }
 
 // DECISIONS-r9 P2: the only six ParseError codes.

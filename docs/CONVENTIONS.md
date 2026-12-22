@@ -33,7 +33,7 @@ New conventions land HERE in the same PR that establishes them — never in comm
 - Steps, on `main` with a clean tree and a green gate:
   1. `node build/build.mjs --out release-out --sha "$(git rev-parse HEAD)" --version X.Y.Z-plus.N`
   2. `node build/main-tree.mjs --pkg release-out --repo . --version X.Y.Z-plus.N` writes `plugins/claude-code/` and the marketplace files.
-  3. Set `version` in `package.json` and `.claude-plugin/plugin.json` to `X.Y.Z-plus.N`, add a `docs/fork/CHANGELOG.md` entry (Portuguese).
+  3. Set `version` in `package.json`, `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json` and the local (git-ignored) `package-lock.json` to `X.Y.Z-plus.N`, add a `docs/fork/CHANGELOG.md` entry (Portuguese).
   4. Commit `chore(release): vX.Y.Z-plus.N` as the owner (not upstream's bot), annotated tag `vX.Y.Z-plus.N`, push `main` and the tag.
 - Upstream's `release.yml` publishes to npm and is not used by the fork.
 
@@ -43,7 +43,7 @@ New conventions land HERE in the same PR that establishes them — never in comm
 
 - Branch names: `<type>/<short-kebab-slug>` describing the change (`fix/timeline-recent`, `docs/project-living-docs`). Never adopt a tracker's auto-generated branch name.
 - Work on a branch, merge into `main` locally or through a PR on `PedroHenriqueNS/context-mode-plus`; `main` is what users install.
-- `upstream` remote = `mksglu/context-mode`. Pull an upstream release with a merge of its tag into a branch, rerun the gate, fix the identity pins it brings, then merge.
+- `upstream` remote = `mksglu/context-mode`. Pull an upstream release with a merge of its tag into a branch, rerun the gate, fix the identity pins it brings, then merge. Keep the fork's copy of the build output (below) in the merge commit and regenerate it in the release commit. Files that merge without a conflict can still carry upstream's identity: search what the tag added for `mksglu/context-mode`, `PLUGIN_MARKETPLACE_NAME` and `context-mode@context-mode`, and guard new workflows ([PITFALLS.md](PITFALLS.md)).
 
 ---
 
@@ -60,7 +60,7 @@ New conventions land HERE in the same PR that establishes them — never in comm
 - `node --test`, flat files `tests/NNNN-<area>.test.mjs`; a new test goes in the file that owns its area (`docs/architecture/TEST-LAYOUT.md`). TDD: write the failing test, see it fail, then implement.
 - Fork identity tests live in `tests/0007-identity.test.mjs`. Upstream tests that pinned upstream's identity are updated to the fork's, never deleted or skipped.
 - Run tests with a temp `HOME` and without `CLAUDE_CONFIG_DIR` / `CONTEXT_MODE_DATA_DIR`; `scripts/gate.mjs` does it for every layer. Some cases run the real `claude` and an uninstall.
-- `node scripts/gate.mjs --all` must pass before merging to `main`. Known machine failures: the two `release/smoke: claude-code with … no claude on PATH` cases fail where `claude` is installed.
+- `node scripts/gate.mjs --all` must pass before merging to `main`. Known machine failures: the two `release/smoke: claude-code with … no claude on PATH` cases fail where `claude` is installed. Known upstream failures, the same on a clean `v2.2.23` tree: the e2e cases `GP1/opencode-clientinfo-detect` (second one) and `GP1/no-dynamic-require` (it reads one line of a worker's template string as code). The gate stops at the first failed layer, so on such a machine run the later layers by hand.
 
 ---
 
@@ -82,7 +82,7 @@ Same map as in `AGENTS.md`: architecture → `ARCHITECTURE.md` (and its diagram 
 |---|---|
 | This file | Project-wide coding rules |
 | Past failures + fixes | `docs/PITFALLS.md` |
-| Upstream design decisions | `docs/adr/` |
+| Upstream design decisions | `docs/architecture/adr/` |
 | Fork identity and version rules (summary) | `docs/fork/README.md` |
 
 When establishing a new convention (in code review, brainstorming, direct user instruction), add it HERE in the same PR.

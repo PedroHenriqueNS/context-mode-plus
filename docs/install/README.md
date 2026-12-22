@@ -1,6 +1,6 @@
 # Install context-mode v2
 
-Use your agent's own install command. Each line below is the native command, then the native update command. After it, run the check: `context-mode doctor`.
+context-mode supports 11 agents. Use your agent's own install command. Each line below is the native command, then the native update command. After it, run the check: `context-mode doctor`.
 
 The agents with no install command of their own use the npm route: `npm i -g context-mode`, then `context-mode setup`.
 
@@ -19,6 +19,7 @@ The agents with no install command of their own use the npm route: `npm i -g con
 | Gemini CLI | `gemini extensions install https://github.com/mksglu/context-mode` | `gemini extensions update context-mode` |
 | Qwen Code | `qwen extensions install https://github.com/mksglu/context-mode:context-mode` | `qwen extensions update context-mode` |
 | Pi | `pi install npm:context-mode` | `pi update --extensions` |
+| OMP | `omp plugin install context-mode` | `omp plugin upgrade context-mode` |
 | OpenCode | `opencode plugin add context-mode` (1.19: `opencode plugin context-mode --global`) | `opencode plugin update` (1.19: `opencode plugin context-mode --global --force`) |
 | ZCode | `zcode plugins marketplace add mksglu/context-mode`, then `zcode plugins install context-mode@context-mode` | `zcode plugins update context-mode@context-mode` |
 | Copilot CLI, Kiro, VS Code | `npm i -g context-mode`, then `context-mode setup --agents <id>` | `context-mode upgrade` |
@@ -80,6 +81,7 @@ Each page gives one command, what setup changes, how to check it, how to remove 
 | Copilot CLI | [copilot-cli.md](./copilot-cli.md) | `copilot mcp add`, writes hooks and skills | yes, 1.0.103 |
 | Gemini CLI | [gemini.md](./gemini.md) | `gemini extensions link --consent` | yes, 0.65.0 |
 | Kiro | [kiro.md](./kiro.md) | writes `~/.kiro/settings/mcp.json`, hooks and skills | config only: Kiro not installed |
+| OMP | [omp.md](./omp.md) | `omp plugin install context-mode` | yes, 18.20.0 |
 | OpenCode | [opencode.md](./opencode.md) | writes `opencode.json` (MCP and plugin), skills | yes, 1.19.4 |
 | Pi | [pi.md](./pi.md) | `pi install <package folder>` | yes, 1.4.0 |
 | Qwen Code | [qwen.md](./qwen.md) | `qwen extensions link` | yes, 0.26.0 |
@@ -135,9 +137,11 @@ If you update with npm yourself (`npm i -g context-mode`), most agents need noth
 | Agent | After `npm i -g` |
 |---|---|
 | Claude Code | Claude Code runs its own copy of the plugin. Run `context-mode setup --repair` (it runs `claude plugin marketplace update context-mode-plus` and `claude plugin update context-mode@context-mode-plus` in the profile it found), or run those two commands yourself. `context-mode doctor` fails with this fix line while the copy is old. |
-| Codex, Copilot CLI, Gemini CLI, Kiro, OpenCode, Pi, Qwen Code, VS Code, Z Code | Nothing. Restart the agent. |
+| Codex, Copilot CLI, Gemini CLI, Kiro, OMP, OpenCode, Pi, Qwen Code, VS Code, Z Code | Nothing. Restart the agent. |
 
 Run `context-mode doctor` to check. It changes nothing.
+
+On a 1.0.x global npm install, `context-mode upgrade` prints the native command and leaves the installed package as it is. Run `npm i -g context-mode` once; after that `context-mode upgrade` works as above. Plugin installs update with the agent's own command in the table at the top.
 
 ## Uninstall
 
@@ -146,7 +150,11 @@ context-mode setup --remove
 npm rm -g context-mode
 ```
 
-`setup --remove` puts each touched file back. It reports what it restored.
+`setup --remove` puts each touched file back. It reports what it restored. To remove the plugin from one agent, run the Remove step on that agent's page.
+
+If you also use the Private AI Gateway, remove it with its own CLI: `npx @context-mode/cli disconnect`, then `npx @context-mode/cli logout`. Run `disconnect` first: it uses the saved sign-in to find the Gateway entries in each agent's config, and `logout` deletes that sign-in.
+
+Never run `rm -rf ~/.context-mode`: the plugin and the Private AI Gateway CLI both keep files there (the plugin's indexes and backups, the Gateway sign-in).
 
 ## Troubleshooting
 
@@ -176,4 +184,4 @@ The first run failed, and the failures were real defects. All four are fixed and
 | The npm package had no `.claude-plugin/marketplace.json`, and Claude Code needs an `owner` object in it | D-INST-3 |
 | Install-docs checker had no rule for CLI flags or page content | D-INST-4 |
 
-Open: Kiro, VS Code and ZCode were not installed, so their rows prove the config entry and handshake only. No logged-in agent session fired a hook. Evidence: [CLI report](https://github.com/mksglu/context-mode/blob/274600e2ffab843e89c1dfa09b0d649e650c962f/docs/v2/CLI-REPORT.md), [engine tests](../../tests/0019-setup-engine.test.mjs), [manifest tests](../../tests/build/manifests.test.mjs).
+Open: Kiro, VS Code and ZCode were not installed, so their rows prove the config entry and handshake only. No logged-in agent session fired a hook. Evidence: [CLI report](https://github.com/mksglu/context-mode/blob/274600e2ffab843e89c1dfa09b0d649e650c962f/docs/v2/CLI-REPORT.md), [engine tests](../../tests/0019-setup-engine.test.mjs), [manifest tests](../../tests/0018-build.test.mjs) ("ADR-0018 build: manifests").

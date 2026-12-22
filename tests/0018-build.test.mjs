@@ -94,14 +94,14 @@ describe("ADR-0018 build: release-out tree", () => {
 
   // Skills fix: gemini loads <extension>/skills and pi loads package.json pi.skills unrendered, so the build writes
   // each host's copy from the one skills/ source with that host's real tool names (split/join, D-HQ-SKILLS-1).
-  test("[M6] build/command-skills: gemini skills/ and pi pi/skills are the 3 skills rendered with the host tool names", async (t) => {
+  test("[M6] build/command-skills: gemini and omp skills/ (D-OMP-SKILLS-1) and pi pi/skills are the 3 skills rendered with the host tool names", async (t) => {
     const { renderSkill } = await import("../src/setup/registry.ts");
     const { getAdapter } = await import("../src/adapters/table.ts");
     const { out, status, stderr } = build(t);
     assert.equal(status, 0, stderr);
     // D-HQ-SKILLS-3: qwen reads the same <extension>/skills dir as gemini, so that dir names both tools.
     // D-R33-CC-SKILLS-1: Claude Code always loads <plugin>/skills too, so that dir names its tool first.
-    for (const [id, dir, stats, prefixes] of [["gemini", "skills", "mcp__plugin_context-mode_context-mode__ctx_stats or mcp_context-mode_ctx_stats or mcp__context-mode__ctx_stats", ["mcp__plugin_context-mode_context-mode__", "mcp_context-mode_", "mcp__context-mode__"]], ["pi", "pi/skills", "ctx_stats", [""]]]) {
+    for (const [id, dir, stats, prefixes] of [["gemini", "skills", "mcp__plugin_context-mode_context-mode__ctx_stats or mcp_context-mode_ctx_stats or mcp__context-mode__ctx_stats or ctx_stats", ["mcp__plugin_context-mode_context-mode__", "mcp_context-mode_", "mcp__context-mode__", ""]], ["omp", "skills", "mcp__plugin_context-mode_context-mode__ctx_stats or mcp_context-mode_ctx_stats or mcp__context-mode__ctx_stats or ctx_stats", ["mcp__plugin_context-mode_context-mode__", "mcp_context-mode_", "mcp__context-mode__", ""]], ["pi", "pi/skills", "ctx_stats", [""]]]) {
       assert.equal(getAdapter(id).skillChannel.path, dir, id + " skill channel is the build dir");
       assert.deepEqual(readdirSync(path.join(out, dir)).sort(), [...SKILLS].sort(), dir);
       for (const s of SKILLS) {
@@ -264,6 +264,7 @@ describe("ADR-0018 build: manifests", () => {
     ".codex-plugin/hooks.json", // ADR-0023 D-NI-CODEX-1
     ".codex-plugin/mcp.json",
     ".codex-plugin/plugin.json",
+    ".omp-plugin/plugin.json", // #1574 D-1574-OMP-MARKET-1
     ".zcode-plugin/hooks.json", // D-R44-ZCODE-PLUGIN-1
     ".zcode-plugin/plugin.json",
     "copilot/plugin.json",
@@ -379,6 +380,12 @@ describe("ADR-0018 build: manifests", () => {
     assert.deepEqual(claude.hooks.PreToolUse, [{ hooks: [{ command: claudeCmd, timeout: 5, type: "command" }], matcher: MATCHERS["claude-code"] }]);
     assert.deepEqual(claude.hooks.PostToolUse, [{ hooks: [{ command: claudeCmd, timeout: 5, type: "command" }], matcher: `^(${CC_MATCHER_NAMES}|mcp__plugin_context-mode_context-mode__ctx_.*|mcp__.*)$` }]);
     assert.deepEqual(claude.hooks.SessionStart, [{ hooks: [{ command: claudeCmd, timeout: 5, type: "command" }] }]);
+    // #1408, #1449, ADR-0009 §1: Claude Code also registers PostToolUseFailure, so host tool failures are journalled as toolerr
+    // rows. Same command, timeout and matcher as PostToolUse: a failed third-party MCP call reaches the journal too.
+    const [post] = claude.hooks.PostToolUse, [fail] = claude.hooks.PostToolUseFailure;
+    assert.deepEqual(fail.hooks, post.hooks);
+    assert.equal(fail.matcher, post.matcher);
+    for (const tool of ["Bash", "mcp__grafana__get_datasource", "mcp__plugin_agy-fast_fast__run_checks"]) assert.ok(new RegExp(fail.matcher).test(tool), tool);
     // D-FU-RM-QWEN-1: Qwen replaces only ${CLAUDE_PLUGIN_ROOT} in hook commands.
     const qwenCmd = 'node "${CLAUDE_PLUGIN_ROOT}/hook.mjs" --agent qwen';
     const qwen = readJson(dir, "hooks/qwen.json");
@@ -432,6 +439,19 @@ describe("ADR-0018 build: manifests", () => {
     }
   });
 
+  // #1574: `omp plugin install context-mode@context-mode` (Marketplace) loads the omp.extensions extension and, from the
+  // plugin's .claude-plugin/plugin.json, the Claude Code MCP server too: every ctx_* tool twice. OMP 19.8.6 reads
+  // .omp-plugin/plugin.json before .claude-plugin/plugin.json for mcpServers (discovery/claude-plugins.ts
+  // resolvePluginMCPConfig); an empty map there registers no server. Claude Code never reads .omp-plugin/.
+  test("[#1574] D-1574-OMP-MARKET-1: .omp-plugin/plugin.json names the plugin and declares no MCP server", (t) => {
+    const dir = scratch(t);
+    generateManifests(dir, "2.0.0");
+    assert.deepEqual(readJson(dir, ".omp-plugin/plugin.json"), {
+      author: { name: DEV.author, url: DEV.homepage }, description: DEV.description, mcpServers: {}, name: "context-mode", version: "2.0.0",
+    });
+    assert.deepEqual(Object.keys(readJson(dir, ".claude-plugin/plugin.json").mcpServers), ["context-mode"], "Claude Code keeps its server");
+  });
+
   test("an unknown installMode is a build-time hard stop (step 4)", (t) => {
     const dir = scratch(t);
     const bad = { ...getAdapter("qwen"), installMode: "floppy" };
@@ -442,8 +462,8 @@ describe("ADR-0018 build: manifests", () => {
   // name, version, bin, type, engines, files and pi (Pi reads "pi".extensions from the package dir); no dependencies,
   // no scripts, no private.
   const D1_FILES = [
-    ".claude-plugin", ".codex-plugin", ".zcode-plugin", "LICENSE", "README.md", "SHA256SUMS", "cli.mjs", "codex", "copilot", "fixtures", "gemini-extension.json", "hook.mjs", "hooks",
-    "opencode", "pi", "qwen-extension.json", "run.mjs", "search.mjs", "server.mjs", "skills",
+    ".claude-plugin", ".codex-plugin", ".omp-plugin", ".zcode-plugin", "LICENSE", "README.md", "SHA256SUMS", "cli.mjs", "codex", "copilot", "fixtures", "gemini-extension.json", "hook.mjs", "hooks",
+    "omp", "opencode", "pi", "qwen-extension.json", "run.mjs", "search.mjs", "server.mjs", "skills",
   ];
   test("package.json is the D1 npm shape: name, version, bin, type, engines, files, pi (extensions, skills)", (t) => {
     const dir = scratch(t);
@@ -456,6 +476,7 @@ describe("ADR-0018 build: manifests", () => {
       files: D1_FILES,
       main: "./opencode/plugin.js", // ADR-0023 D-NI-OPENCODE-1
       name: "context-mode",
+      omp: { extensions: ["./omp/index.js"] }, // ADR-0026 D-OMP-MANIFEST-1: OMP reads its own key; pi key unchanged
       pi: { extensions: ["./pi/index.js"], skills: ["./pi/skills"] },
       repository: { type: "git", url: `git+${RELEASE_REPO_URL}` },
       type: "module",
@@ -469,6 +490,7 @@ describe("ADR-0018 build: manifests", () => {
       ...META,
       name: "context-mode", version: "2.0.0", type: "module", bin: { "context-mode": "cli.mjs" }, engines: { node: ">=24.15.0" },
       files: D1_FILES, main: "./opencode/plugin.js", exports: { ".": "./opencode/plugin.js", "./server": "./opencode/plugin.js" }, pi: { extensions: ["./pi/index.js"], skills: ["./pi/skills"] },
+      omp: { extensions: ["./omp/index.js"] },
       repository: { type: "git", url: `git+${RELEASE_REPO_URL}` },
     };
     assert.doesNotThrow(() => assertOutPackageJson(ok));
@@ -481,6 +503,8 @@ describe("ADR-0018 build: manifests", () => {
     assert.throws(() => assertOutPackageJson({ ...ok, engines: { node: ">=22.5.0" } }), /engines/);
     assert.throws(() => assertOutPackageJson({ ...ok, files: D1_FILES.slice(1) }), /files/);
     assert.throws(() => assertOutPackageJson({ ...ok, pi: { extensions: ["./pi/index.js"], skills: ["./pi/skills"], prompts: [] } }), /pi/);
+    assert.throws(() => assertOutPackageJson({ ...ok, omp: { extensions: ["./pi/index.js"] } }), /omp/); // D-OMP-MANIFEST-1
+    assert.throws(() => assertOutPackageJson({ ...ok, omp: { extensions: ["./omp/index.js"], skills: ["./skills"] } }), /omp/);
     // D-RN-REPO-1: npm provenance (E422) needs repository.url to name the source repo; npm pkg fix form, so it stays a no-op.
     assert.throws(() => assertOutPackageJson({ ...ok, repository: { type: "git", url: "" } }), /repository/);
     assert.throws(() => assertOutPackageJson({ ...ok, repository: { type: "git", url: `https://github.com/${FORK_REPO_SLUG}` } }), /repository/);
@@ -488,7 +512,7 @@ describe("ADR-0018 build: manifests", () => {
       assert.throws(() => assertOutPackageJson({ ...ok, [key]: "x" }), new RegExp(key));
     }
     assert.throws(() => assertOutPackageJson({ ...ok, main: "./server.mjs" }), /main/); // ADR-0023 D-NI-OPENCODE-1
-    for (const key of ["pi", "bin", "engines", "files", "repository"]) {
+    for (const key of ["pi", "omp", "bin", "engines", "files", "repository"]) {
       const { [key]: _drop, ...missing } = ok;
       assert.throws(() => assertOutPackageJson(missing), new RegExp(key));
     }
@@ -699,7 +723,7 @@ describe("ADR-0019 build: host skills", () => {
   // N5 (2.0.0-next.5 live runs): codex ctx-stats said "mcp_context-mode_mcp__context_mode__ctx_stats". Setup rendered the
   // home-dir skills from the package skills/ dir, which build.mjs already rendered with Gemini's prefix, so the prefix
   // doubled. Expected names: each host's real tool name as the host lists it (adapters TOOL_NAME_PREFIX, D-HQ-COPILOT-NAMES-2).
-  const SHARED_STATS = "mcp__plugin_context-mode_context-mode__ctx_stats or mcp_context-mode_ctx_stats or mcp__context-mode__ctx_stats";
+  const SHARED_STATS = "mcp__plugin_context-mode_context-mode__ctx_stats or mcp_context-mode_ctx_stats or mcp__context-mode__ctx_stats or ctx_stats"; // omp reads skills/ too (D-OMP-SKILLS-1)
   const CTX_STATS_NAME = {
     // D-HQ-SKILLS-3, D-R33-CC-SKILLS-1: claude-code, gemini and qwen share <plugin>/skills
     "claude-code": SHARED_STATS,
@@ -712,6 +736,7 @@ describe("ADR-0019 build: host skills", () => {
     zcode: "mcp__context-mode__ctx_stats",
     pi: "ctx_stats",
     opencode: "ctx_stats",
+    omp: SHARED_STATS, // D-OMP-SKILLS-1: <plugin>/skills, bare ctx_stats
   };
 
   test("[D-N5-SKILL-1] the built package's ctx-stats skill names each host's real tool once, never a doubled prefix", () => {
@@ -733,12 +758,13 @@ describe("ADR-0019 build: host skills", () => {
     for (const name of SKILLS) {
       let rest = readFileSync(path.join(out, "skills", name, "SKILL.md"), "utf8");
       for (const tool of toolsIn(SOURCE[name])) {
-        for (const p of [ADAPTERS.find((a) => a.id === "claude-code").toolNamePrefix, gemini.toolNamePrefix, qwen.toolNamePrefix]) {
+        // D-OMP-SKILLS-1: omp reads <plugin>/skills too, so the bare name is last (after the prefixed names are cut out).
+        for (const p of [ADAPTERS.find((a) => a.id === "claude-code").toolNamePrefix, gemini.toolNamePrefix, qwen.toolNamePrefix, getAdapter("omp").toolNamePrefix]) {
           assert.ok(rest.includes(p + tool), `${name} names ${p + tool}`);
           rest = rest.split(p + tool).join("");
         }
       }
-      assert.equal(rest.includes("ctx_"), false, `${name} names a tool that is not claude-code's, gemini's or qwen's: ${rest}`);
+      assert.equal(rest.includes("ctx_"), false, `${name} names a tool that is not claude-code's, gemini's, qwen's or omp's: ${rest}`);
     }
   });
 
@@ -852,6 +878,7 @@ describe("ADR-0019 build: npm package", () => {
       files: top,
       main: "./opencode/plugin.js", // ADR-0023 D-NI-OPENCODE-1: OpenCode imports the plugin by package name
       name: "context-mode",
+      omp: { extensions: ["./omp/index.js"] }, // ADR-0026 D-OMP-MANIFEST-1
       pi: { extensions: ["./pi/index.js"], skills: ["./pi/skills"] },
       repository: { type: "git", url: `git+${RELEASE_REPO_URL}` }, // D-RN-REPO-1
       type: "module",
@@ -885,7 +912,9 @@ describe("ADR-0019 build: npm package", () => {
     // D-README-DWELL-1 (owner 2026-11-03: "GitHub reposuna ekledigimiz bench dizini ya da diger dizinlerdeki referanslari ekleyelim"):
     // architecture records (ADRs, HOOKS-FIRE) may be linked; guides stay on contextmode.ai.
     // D-README-HOW-2 (owner 2026-11-03: "kronolojik hikayesi"): How it works ends with one link to docs/how-it-works.md.
-    const docPages = targetsOf(npmText).filter((t) => t.startsWith(BLOB + "docs/") && !t.startsWith(BLOB + "docs/architecture/") && t !== BLOB + "docs/how-it-works.md" && t.split("#")[0].split("?")[0].endsWith(".md"));
+    // D-INSTALL-GUARD-1: the install guide and its #uninstall anchor (the same exception as tests/0014).
+    const docPages = targetsOf(npmText).filter((t) => t.startsWith(BLOB + "docs/") && !t.startsWith(BLOB + "docs/architecture/") && t !== BLOB + "docs/how-it-works.md" &&
+      t.split("#")[0] !== BLOB + "docs/install/README.md" && t.split("#")[0].split("?")[0].endsWith(".md"));
     assert.deepEqual(docPages, [], "the npm README links no repo guide page (D-README-LINKS-2)");
     assert.ok(npmText.includes("](https://github.com/mksglu/context-mode/blob/v2.0.0/LICENSE)"));
   });
@@ -954,8 +983,10 @@ describe("ADR-0019 build: npm package", () => {
     assert.deepEqual(packed.bin, { "context-mode": "cli.mjs" }, "npm must keep the bin entry");
   });
 
-  test("[M7] cli/help: --help prints usage with examples on stdout, exit 0; no args too", () => {
-    for (const args of [["--help"], ["-h"], []]) {
+  test("[M7] cli/help: --help prints usage with examples on stdout, exit 0; bare on a pipe is the MCP server, not help (D-1458-BARE-MCP-1)", () => {
+    const bare = cli([], "");
+    assert.doesNotMatch(bare.stdout, /Usage: context-mode <command>/);
+    for (const args of [["--help"], ["-h"]]) {
       const r = cli(args);
       assert.equal(r.status, 0, r.stderr);
       assert.match(r.stdout, /Usage: context-mode <command>/);
@@ -990,6 +1021,25 @@ describe("ADR-0019 build: npm package", () => {
       assert.equal(v2.stdout, direct.stdout);
     });
   }
+
+  // D-REPLACE-TRIGGER-CONST-1 (amends D-R48-TRIGGER-1): owner rule "ana kural hicbir zaman flag env kullanmiyoruz".
+  // The built hook replaces a 5000 B Bash output (over the 4096 B trigger) whatever CTX_REPLACE_TRIGGER_BYTES holds.
+  test("[D-REPLACE-TRIGGER-CONST-1] built hook.mjs replaces a 5000 B Bash output with CTX_REPLACE_TRIGGER_BYTES set or unset", () => {
+    const big = Array.from({ length: 100 }, (_, i) => `line ${String(i).padStart(3, "0")} ` + "x".repeat(40)).join("\n") + "\n";
+    assert.equal(Buffer.byteLength(big, "utf8"), 5000);
+    for (const value of [undefined, "8192", "32768", "1e9"]) {
+      const dir = mkdtempSync(path.join(scratch, "trigger-"));
+      assert.equal(spawnSync("git", ["init", "-q", dir]).status, 0);
+      const env = { PATH: process.env.PATH ?? "", HOME: dir, USERPROFILE: dir, CLAUDE_PROJECT_DIR: dir, ...(value === undefined ? {} : { CTX_REPLACE_TRIGGER_BYTES: value }) };
+      const input = JSON.stringify({ hook_event_name: "PostToolUse", session_id: "s9001", cwd: dir, tool_name: "Bash", tool_input: { command: "cat big.log" }, tool_use_id: "t1", tool_response: { stdout: big, stderr: "", interrupted: false, isImage: false } });
+      const r = spawnSync(process.execPath, [path.join(out, "hook.mjs"), "--agent", "claude-code"], { encoding: "utf8", input, env, cwd: dir });
+      assert.equal(r.status, 0, r.stderr);
+      const replaced = r.stdout === "" ? undefined : JSON.parse(r.stdout).hookSpecificOutput?.updatedToolOutput?.stdout;
+      assert.equal(typeof replaced, "string", `CTX_REPLACE_TRIGGER_BYTES=${value ?? "(unset)"}: the 5000 B output must be replaced, got ${r.stdout.slice(0, 200)}`);
+      assert.ok(replaced.includes("ctx_search"), replaced);
+      assert.ok(Buffer.byteLength(replaced, "utf8") < 5000, replaced);
+    }
+  });
 
   test("[M7] cli/hook-v1-platform-map: every v1 platform name maps to its v2 agent id", async () => {
     const { V1_PLATFORM_AGENT } = await import("../src/entries/cli.ts");
@@ -1184,6 +1234,12 @@ describe("ADR-0023 build: native host manifests", () => {
     assert.equal(p.version, VERSION);
     for (const rel of p.pi.extensions) assert.ok(isFile(pkg, stripRoot(rel)), "pi extension " + rel);
     for (const dir of p.pi.skills) assertSkills(pkg, dir, "", "pi");
+    // ADR-0026 T15 (D-OMP-MANIFEST-1): OMP reads package.json "omp".extensions; the wrapper calls the Pi factory, under 1 KB.
+    assert.deepEqual(p.omp, { extensions: ["./omp/index.js"] });
+    for (const rel of p.omp.extensions) {
+      assert.ok(isFile(pkg, stripRoot(rel)), "omp extension " + rel);
+      assert.ok(statSync(path.join(pkg, stripRoot(rel))).size < 1024, "omp wrapper is under 1 KB");
+    }
     assert.equal(typeof p.main, "string", "opencode: package.json main (OpenCode imports the plugin by package name)");
     assert.equal(stripRoot(p.main), "opencode/plugin.js");
     assert.ok(isFile(pkg, stripRoot(p.main)), "opencode: main " + p.main + " shipped");

@@ -51,7 +51,8 @@ function main() {
   const buildIdx = joined.search(/build/i);
   const lintIdx = joined.search(/lint/i);
   const gpIdx = joined.search(/e2e\/cases\/run\.mjs/);
-  const unitIdx = joined.search(/node --test "tests\/\*\*\/\*\.test\.mjs"|v2 unit tests/);
+  // D-CI-EXITCODE-1: the unit step names its reporters before the glob, so the glob alone marks the step.
+  const unitIdx = joined.indexOf('"tests/**/*.test.mjs"');
   if ([buildIdx, lintIdx, gpIdx, unitIdx].some((i) => i === -1)) {
     return fail("ci.yml test job must run build, lint, e2e/cases/run.mjs, then the v2 unit tests (D-M7-CLN-5)");
   }
@@ -71,8 +72,8 @@ function main() {
     return fail("ci.yml must carry no secrets or key env (ADR-0012: no key in CI)");
   }
 
-  if (!/timeout-minutes:\s*20\b/.test(src)) {
-    return fail("ci.yml job must set timeout-minutes: 20 (DEVIATIONS D-M7-CI-2: Windows Node 26 hit the 10 min limit)");
+  if (!src.includes("timeout-minutes: 45\n")) {
+    return fail("ci.yml job must set timeout-minutes: 45 (DEVIATIONS D-M7-CI-2, D-CI-TIMEOUT-30-1, D-CI-TIMEOUT-45-1: Windows hit the 30 min limit)");
   }
 
   console.log(JSON.stringify({ ok: true }));

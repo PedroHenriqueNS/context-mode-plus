@@ -7,7 +7,8 @@ import { CONC } from "./_lib/concurrency.mjs";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import path, { join, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { spawnSync } from "node:child_process";
 import { AGENT_IDS } from "../src/core/contracts/agents.ts";
 import * as C from "../src/core/contracts/constants.ts";
 import { HOOK_HOST_FILE } from "../src/core/contracts/constants.ts";
@@ -32,9 +33,9 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
 
     const SRC = join(dirname(fileURLToPath(import.meta.url)), "../src/core/contracts");
 
-    test("AGENT_IDS has the 10 agents in PRD §3 order", () => {
-      assert.deepEqual([...AGENT_IDS], ["claude-code", "codex", "gemini", "qwen", "copilot-cli", "vscode", "kiro", "zcode", "pi", "opencode"]);
-      assert.equal(AGENT_IDS.length, 10);
+    test("AGENT_IDS has the 10 agents in PRD §3 order, then omp as the 11th (ADR-0026 T17)", () => {
+      assert.deepEqual([...AGENT_IDS], ["claude-code", "codex", "gemini", "qwen", "copilot-cli", "vscode", "kiro", "zcode", "pi", "opencode", "omp"]);
+      assert.equal(AGENT_IDS.length, 11);
     });
 
     test("TOOL_ORDER has the 9 tool names in order", () => {
@@ -59,7 +60,7 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
         DATA_ROOT: "~/.context-mode", LIVE_MODEL: "claude-sonnet-5", LIVE_EFFORT: "low", LIVE_BUDGET_USD: 0.25,
         LIVE_SKIP_LIMIT: 3, RRF_K: 60, SEARCH_P95_MS: 30, HOOK_TIMEOUT_MS: 5000,
         // store additions (impl/02 §0, DEVIATIONS D-M1-3)
-        PROJECT_KEY_HEX_LEN: 16, SCHEMA_VERSION: 6, // D-PATH-LABEL-1: v6 = path labels with forward slashes; r3-ledger: v5 = line_units; D-M5-arch-2: v2 = cost dedup index; D-SEARCH-3: v3 = chunks title + porter; D-SEARCH-4: v4 = trigram table
+        PROJECT_KEY_HEX_LEN: 16, SCHEMA_VERSION: 12, // D-1572-CHUNK-SPAN-1: v12 = per-source chunk rowid span; D-1505-RECALL-READ-1: v11 = recall read index; D-1457-LEAN-READ-2: v10 = state read index; D-1440-CC-SUBAGENT-1: v9 = events.call_id; D-1437-STATS-ROW-1: v8 = events.subagent; D-1401-UNITS-SPAN-1: v7 = per-source line unit rowid span; D-PATH-LABEL-1: v6 = path labels with forward slashes; r3-ledger: v5 = line_units; D-M5-arch-2: v2 = cost dedup index; D-SEARCH-3: v3 = chunks title + porter; D-SEARCH-4: v4 = trigram table
         RETENTION_IDLE_DAYS: 30, RETENTION_SIZE_CAP_BYTES: 524288000,
         PROJECT_DEAD_IDLE_DAYS: 14, MS_PER_DAY: 86400000,
       };
@@ -97,18 +98,18 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
     });
 
     const VARS = {
-      NODE_TOO_OLD: { v: "22.1.0" }, NO_SQLITE: {}, DB_GONE: {}, NO_PROJECT: { kind: "spawn-cwd" },
+      NODE_TOO_OLD: { v: "22.1.0", file: "/opt/node22/bin/node" }, NO_SQLITE: {}, DB_GONE: {}, NO_PROJECT: { kind: "spawn-cwd" },
       UNKNOWN_FIELD: { f: "query" }, TIMEOUT: { ms: 600000 }, NO_RUNTIME: { lang: "python" },
       NO_GIT_BASH: {}, FETCH_FAILED: { code: "ENOTFOUND" }, SSRF: { host: "127.0.0.1" }, OUTSIDE_ROOT: { p: "/etc/passwd", root: "/repo" },
       INVALID_ARGS: { field: "offset", action: "drop offset with sort:\"timeline\"" }, ONE_OF_INPUT: { names: "code, file" },
-      SPAWN_FAILED: { detail: "ENOENT" },
-      DB_CORRUPT: {}, SCHEMA_STALE: { found: 2, want: 1 }, NO_GIT_DIR: { path: "/repo" }, NO_HOME: { name: "HOME" },
+      SPAWN_FAILED: { detail: "ENOENT" }, KILLED_BY_SIGNAL: { sig: "SIGKILL" },
+      DB_CORRUPT: {}, SCHEMA_STALE: { found: 2, want: 1 }, STORE_MIGRATING: { found: 2, want: 12 }, NO_GIT_DIR: { path: "/repo" }, NO_HOME: { name: "HOME" },
       // tools-ops additions (impl/07 A-T2)
       PLUGIN_ROOT_MISSING: { agent: "pi", path: "/home/u/.context-mode/plugins/pi/current" }, BUNDLE_HASH_MISMATCH: {},
       CONFIG_PARSE_FAILED: { agent: "codex", path: "/home/u/.codex/config.toml", format: "toml" },
     };
     const EXPECTED = {
-      NODE_TOO_OLD: "Context Mode needs Node 24.15.0 or newer; you have 22.1.0. Fix: nvm install 24, or install it from https://nodejs.org.", // #1328
+      NODE_TOO_OLD: "Context Mode needs Node 24.15.0 or newer; you have 22.1.0 (/opt/node22/bin/node). Fix: nvm install 24, or install it from https://nodejs.org; put it first on PATH, then restart the agent.", // #1328, #1530
       NO_SQLITE: "node:sqlite failed to load. Fix: run ctx_doctor.",
       DB_GONE: "context.db is gone and its WAL file is still in place. Fix: run ctx_doctor once; it keeps the WAL file in a dated folder and starts a new index.",
       NO_PROJECT: "Project source spawn-cwd is missing. Fix: run ctx_doctor.",
@@ -118,13 +119,15 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
       NO_GIT_BASH: "Git Bash not found. Fix: install Git for Windows.",
       FETCH_FAILED: "Fetch failed: ENOTFOUND. Fix: check the URL or proxy.",
       SSRF: "Blocked private address 127.0.0.1. Fix: use a public URL.",
-      OUTSIDE_ROOT: "Path /etc/passwd is outside the project. Fix: use a path inside /repo.",
+      OUTSIDE_ROOT: "Path /etc/passwd is outside the project and the folders added to this session. Fix: use a path inside /repo, or add its folder to the session (Claude Code /add-dir, Codex --add-dir).", // #1398
       INVALID_ARGS: 'Invalid argument offset. Fix: drop offset with sort:"timeline".',
       ONE_OF_INPUT: "Pass exactly one of code, file. Fix: drop the extra field.",
       SPAWN_FAILED: "Failed to start the process: ENOENT. Fix: check the command and PATH.",
+      KILLED_BY_SIGNAL: "Killed by signal SIGKILL: the process started and the signal ended it. Fix: check what sent SIGKILL (the command itself, a memory limit or a timeout tool); the command and PATH are fine.", // #1605
       // store additions (DEVIATIONS D-M1-2)
       DB_CORRUPT: "context.db failed integrity_check. Fix: run ctx_doctor.",
       SCHEMA_STALE: "context.db schema is version 2, expected 1. Fix: run ctx_doctor.",
+      STORE_MIGRATING: "context.db moves from schema version 2 to 12 after this reply. Fix: call the tool again in a moment.", // #1597
       NO_GIT_DIR: "No git repository at /repo. Fix: run context-mode inside a git repository.",
       NO_HOME: "Env var HOME is not set. Fix: set HOME to your home directory.",
       // tools-ops additions (impl/07 §1 Errors, §2 Errors, §6 Errors; A-T2)
@@ -133,8 +136,8 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
       CONFIG_PARSE_FAILED: "codex config at /home/u/.codex/config.toml did not parse as toml. Fix: fix the syntax error and re-run ctx_upgrade.",
     };
 
-    test("ERROR_TEXT has exactly the 21 codes, each one line with '. Fix: ' (A-C6, impl/07 A-T2)", () => {
-      assert.equal(Object.keys(ERROR_TEXT).length, 21);
+    test("ERROR_TEXT has exactly the 23 codes (KILLED_BY_SIGNAL #1605, STORE_MIGRATING #1597), each one line with '. Fix: ' (A-C6, impl/07 A-T2)", () => {
+      assert.equal(Object.keys(ERROR_TEXT).length, 23);
       assert.deepEqual(Object.keys(ERROR_TEXT).sort(), Object.keys(EXPECTED).sort());
       assert.ok(Object.isFrozen(ERROR_TEXT));
       for (const [code, text] of Object.entries(ERROR_TEXT)) {
@@ -472,7 +475,8 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
       assert.equal(C.PI_GIT_PACKAGE, "git:github.com/mksglu/context-mode@release");
       assert.equal(C.OPENCODE_GIT_SPEC, "git+https://github.com/mksglu/context-mode.git#release");
       // D-R44-UPGRADE-NATIVE-1 (#1309): every agent has its own update command; none names a branch or a dist-tag.
-      assert.equal(C.UPGRADE_HOST_COMMAND.codex, "codex plugin marketplace upgrade context-mode");
+      assert.equal(C.UPGRADE_HOST_COMMAND.codex, "codex plugin marketplace upgrade context-mode && context-mode setup --agents codex"); // #1599
+      assert.equal(C.UPGRADE_HOST_COMMAND.zcode, "zcode plugins update context-mode@context-mode"); // #1598
       assert.equal(C.UPGRADE_HOST_COMMAND.pi, "pi update --extensions");
       assert.equal(C.UPGRADE_HOST_COMMAND.opencode, "opencode plugin update");
       for (const id of AGENT_IDS) {
@@ -567,12 +571,15 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
   });
 });
 
-// D-R48-TRIGGER-1 (#1326 coreycoburn): REPLACE_TRIGGER_BYTES is a documented setting, env CTX_REPLACE_TRIGGER_BYTES.
-test("D-R48-TRIGGER-1: CTX_REPLACE_TRIGGER_BYTES sets the replace trigger; a bad value keeps 4096 (#1326)", () => {
-  assert.equal(C.REPLACE_TRIGGER_ENV, "CTX_REPLACE_TRIGGER_BYTES");
-  assert.equal(C.REPLACE_TRIGGER_BYTES_DEFAULT, 4096);
-  assert.equal(C.readReplaceTrigger(undefined), 4096);
-  assert.equal(C.readReplaceTrigger(""), 4096);
-  assert.equal(C.readReplaceTrigger("8192"), 8192);
-  for (const bad of ["0", "-5", "1.5", "abc", "1e400"]) assert.equal(C.readReplaceTrigger(bad), 4096, bad);
+// D-REPLACE-TRIGGER-CONST-1 (amends D-R48-TRIGGER-1, #1326): owner rule "ana kural hicbir zaman flag env kullanmiyoruz".
+// REPLACE_TRIGGER_BYTES is the constant 4096 (the bench default); no env value changes it, in any process.
+test("D-REPLACE-TRIGGER-CONST-1: REPLACE_TRIGGER_BYTES is 4096 whatever CTX_REPLACE_TRIGGER_BYTES holds", () => {
+  assert.equal(C.REPLACE_TRIGGER_BYTES, 4096);
+  const url = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), "..", "src", "core", "contracts", "constants.ts")).href;
+  const probe = `const m = await import(${JSON.stringify(url)}); process.stdout.write(String(m.REPLACE_TRIGGER_BYTES));`;
+  for (const value of ["8192", "1e9", "1"]) {
+    const r = spawnSync(process.execPath, ["--input-type=module", "-e", probe], { encoding: "utf8", env: { ...process.env, CTX_REPLACE_TRIGGER_BYTES: value } });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, "4096", `CTX_REPLACE_TRIGGER_BYTES=${value} must not change the trigger`);
+  }
 });

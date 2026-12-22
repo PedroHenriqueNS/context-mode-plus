@@ -6,10 +6,10 @@
 import { describe, test } from "node:test";
 import { CONC } from "./_lib/concurrency.mjs";
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { OLD_FORMS, checkLines, checkNativePages, checkNoV1, checkOpencodeCommands, OPENCODE2_INSTALL, checkPages, checkPlainCommands, checkSimpleLines, checkSimplePages, docFiles, fencedBlocks, installSection, v1FreeFiles } from "../build/check-install-docs.mjs";
+import { NATIVE_HOSTS, OLD_FORMS, checkLines, checkNativePages, checkNoV1, checkOpencodeCommands, OPENCODE2_INSTALL, checkPages, checkPlainCommands, checkSimpleLines, checkSimplePages, docFiles, fencedBlocks, installSection, v1FreeFiles } from "../build/check-install-docs.mjs";
 import { getAdapter } from "../src/adapters/table.ts";
 
 describe("ADR-0023 install pages: lines and pages", { concurrency: CONC }, () => {
@@ -114,7 +114,10 @@ describe("ADR-0023 native install commands per host", { concurrency: CONC }, () 
     zcode: [["zcode plugins marketplace add mksglu/context-mode", "zcode plugins install context-mode@context-mode"], ["zcode plugins update context-mode@context-mode"]],
     pi: [["pi install npm:context-mode"], ["pi update --extensions"]],
     // D-OC2-NATIVE-CMD-1: OpenCode 2 first (@opencode/cli 2.2.5: `plugin add`, `plugin update`); the 1.19 form is a plain line after the block.
-    opencode: [["opencode plugin add context-mode"], ["opencode plugin update"]],
+    // #1482: one update line per OpenCode version, each named in a trailing comment (opencode-ai 1.19.6 has no `plugin update`).
+    opencode: [["opencode plugin add context-mode"], ["opencode plugin update                           # OpenCode 2", "opencode plugin context-mode --global --force    # OpenCode 1.19"]],
+    // ADR-0026 M8 (D-OMP-DOCS-1): OMP's own verbs [run omp-r65-platform.md §7].
+    omp: [["omp plugin install context-mode"], ["omp plugin upgrade context-mode"]],
   };
   const FALLBACK = ["copilot-cli", "vscode", "kiro"];
 
@@ -143,7 +146,37 @@ describe("ADR-0023 native install commands per host", { concurrency: CONC }, () 
     assert.ok(install.split("\n").some((l) => l.includes("1.19") && l.includes("opencode plugin context-mode --global")), "1.19 line");
     assert.ok(install.split("\n").some((l) => l.includes("1.19") && l.includes("opencode plugin context-mode --global --force")), "1.19 update line");
     const remove = page.slice(page.indexOf("\n## Remove\n"));
-    assert.equal(fencedBlocks(remove)[0][0], "opencode plugin remove context-mode", "native remove first");
+    assert.equal(fencedBlocks(remove)[0][0], "opencode plugin remove context-mode              # OpenCode 2", "native remove first (#1482: named OpenCode 2)");
+  });
+
+  // #1482 (@AlienAscension): on opencode-ai 1.19.6 the README line `opencode plugin add context-mode` prints help and
+  // exits 1; `opencode plugin context-mode --global` exits 0. 1.19.6 has no `plugin remove` (help, exit 1), and
+  // `plugin update` installs the npm package `update`. @opencode/cli 2.5.1: add, update and remove exit 0.
+  const ocBlock = (text) => { const at = text.indexOf('<details id="install-opencode">'); return at < 0 ? "" : text.slice(at, text.indexOf("</details>", at)); };
+  test("install-native: the README OpenCode block gives OpenCode 2 and OpenCode 1.19 each their own install, update and remove line (#1482)", () => {
+    const lines = ocBlock(read("README.md")).split("\n");
+    assert.ok(lines.length > 1, "README has the install-opencode block");
+    const has = (...parts) => lines.some((l) => parts.every((p) => l.includes(p)));
+    assert.ok(lines.includes(OPENCODE2_INSTALL), "OpenCode 2 install line");
+    assert.ok(lines.some((l) => l.includes("1.19") && l.includes("opencode plugin context-mode --global") && !l.includes("--force")), "1.19 install line");
+    assert.ok(has("1.19", "opencode plugin context-mode --global --force"), "1.19 update line");
+    assert.ok(has("1.19", "context-mode setup --remove --agents opencode"), "1.19 remove line");
+    assert.ok(has("OpenCode 2", "opencode plugin update"), "the update line names OpenCode 2");
+    assert.ok(has("OpenCode 2", "opencode plugin remove context-mode"), "the remove line names OpenCode 2");
+  });
+
+  test("install-native: checkOpencodeCommands fails a README OpenCode block that has no 1.19 install line (#1482)", () => {
+    const only2 = '<details id="install-opencode"><summary><b>OpenCode</b></summary>\n\n```sh\nopencode plugin add context-mode\n```\n\n</details>\n';
+    const out = checkOpencodeCommands({ "README.md": only2 }).join("\n");
+    assert.ok(out.includes("1.19"), "a README OpenCode block with only the OpenCode 2 line is a finding: " + out);
+    const both = only2.replace("opencode plugin add context-mode\n", "opencode plugin add context-mode           # OpenCode 2\nopencode plugin context-mode --global      # OpenCode 1.19\n");
+    assert.deepEqual(checkOpencodeCommands({ "README.md": both }), []);
+  });
+
+  test("install-native: opencode.md names the OpenCode versions the commands ran on, opencode-ai 1.19.6 and @opencode/cli 2.5.1 (#1482)", () => {
+    const install = installSection(read("docs", "install", "opencode.md"));
+    assert.ok(install.includes("1.19.6"), "opencode-ai npm latest is 1.19.6");
+    assert.ok(install.includes("2.5.1"), "@opencode/cli npm latest is 2.5.1");
   });
 
   test("install-native: the real docs pass checkOpencodeCommands", () => {
@@ -177,6 +210,33 @@ describe("ADR-0023 native install commands per host", { concurrency: CONC }, () 
     }
   });
 
+  // T52 (ADR-0026 M8, D-OMP-DOCS-1): omp is a native host; its page exists and names only OMP's own commands.
+  test("install-native: T52 omp is a native host and docs/install/omp.md names OMP's own install, update and remove", () => {
+    assert.ok(NATIVE_HOSTS.includes("omp"), "NATIVE_HOSTS has omp");
+    assert.ok(existsSync(path.join(REPO, "docs", "install", "omp.md")), "docs/install/omp.md exists");
+    const page = read("docs", "install", "omp.md");
+    for (const c of ["curl -fsSL https://omp.sh/install | sh", "irm https://omp.sh/install.ps1 | iex", "omp plugin install context-mode",
+      "omp plugin upgrade context-mode", "omp update", "omp plugin uninstall context-mode"]) assert.ok(fencedBlocks(page).flat().includes(c), `omp.md fence: ${c}`);
+    assert.equal(fencedBlocks(page.slice(page.indexOf("\n## Remove\n")))[0][0], "omp plugin uninstall context-mode", "native remove first");
+    for (const bad of ["npm:context-mode", "context-mode@next", "#release", "PI_CODING_AGENT_DIR"]) assert.ok(!page.includes(bad), `omp.md has ${bad}`);
+    const list = read("docs", "install", "README.md");
+    assert.ok(list.includes("11 agents") && !list.includes("10 agents"), "docs/install/README.md says 11 agents");
+    assert.ok(list.includes("| OMP | `omp plugin install context-mode` | `omp plugin upgrade context-mode` |"), "docs/install/README.md OMP row");
+  });
+
+  // ADR-0026 M8 (D-OMP-DOCS-1): the architecture docs name OMP as the 11th agent with its own verbs.
+  test("install-native: T52 ADR-0023, PRD, TECH-SPEC, 01-contracts, 12-plugins and DEVIATIONS name OMP (D-OMP-DOCS-1)", () => {
+    const a23 = read("docs", "architecture", "adr", "ADR-0023-native-install.md");
+    assert.ok(a23.includes("| omp | `omp plugin install context-mode` |") && a23.includes("`omp plugin upgrade context-mode`"), "ADR-0023 omp row");
+    const prd = read("docs", "architecture", "PRD.md");
+    assert.ok(prd.includes("11 agents") && prd.includes("| OMP | in-process plugin |"), "PRD agent table");
+    const spec = read("docs", "architecture", "TECH-SPEC.md");
+    assert.ok(spec.includes("**[D] Agents (11):**") && spec.includes("OpenCode 2, OMP."), "TECH-SPEC agent list");
+    assert.ok(read("docs", "architecture", "modules", "01-contracts.md").includes('"pi","opencode","omp"] as const'), "01-contracts AGENT_IDS");
+    assert.ok(read("docs", "architecture", "modules", "12-plugins.md").includes("ADR-0026"), "12-plugins names the OMP plugin");
+    assert.ok(read("docs", "architecture", "DEVIATIONS.md").includes("| D-OMP-DOCS-1 |"), "DEVIATIONS row");
+  });
+
   test("install-native: the real pages pass checkNativePages", () => {
     const pages = Object.fromEntries([...Object.keys(NATIVE), ...FALLBACK].map((id) => [`${id}.md`, read("docs", "install", `${id}.md`)]));
     assert.deepEqual(checkNativePages(pages), []);
@@ -195,7 +255,8 @@ describe("ADR-0023 native install commands per host", { concurrency: CONC }, () 
       const text = read(...file);
       for (const [id, [install, update]] of Object.entries(NATIVE)) {
         // D-README-FIX-1: README.md shows the install commands as fence lines, so it checks the plain command.
-        for (const cmd of [...install, ...update]) assert.ok(text.includes(file.length === 1 ? cmd : `\`${cmd}\``), `${file.join("/")} lacks ${cmd} (${id})`);
+        // #1482: the table cell holds the command without the page's trailing host version comment.
+        for (const cmd of [...install, ...update]) assert.ok(text.includes(file.length === 1 ? cmd : `\`${cmd.split("  # ")[0].trimEnd()}\``), `${file.join("/")} lacks ${cmd} (${id})`);
       }
       assert.ok(!text.includes("prerelease tag") && !text.includes("current 2.0 release tag"), `${file.join("/")} still names the preview tag`);
       assert.ok(text.includes("context-mode doctor"), `${file.join("/")} lacks doctor`);
@@ -229,6 +290,74 @@ describe("ADR-0023 native install commands per host", { concurrency: CONC }, () 
       "d.md": "```sh\nqwen extensions install https://github.com/mksglu/context-mode:context-mode\npi install npm:context-mode\nnpm i -g context-mode\n```",
     };
     assert.deepEqual(checkPlainCommands(plain), []);
+  });
+
+  // D-INSTALL-GUARD-1 (handoff Leak 5, P0.2): an agent handed the GitHub link reads the root install.md. It names this repo
+  // as the Local OSS Plugin, copies each agent's own install and remove lines from docs/install, keeps the Private AI
+  // Gateway command behind a guard line, and says never to delete ~/.context-mode (both products keep files there).
+  const GUARD = "Never run `npx @context-mode/cli` unless the user explicitly asked for the Private AI Gateway (hosted or self-hosted).";
+  const KEEP_HOME = "Never run `rm -rf ~/.context-mode`";
+  const GW_OFF = "`npx @context-mode/cli disconnect`, then `npx @context-mode/cli logout`";
+  const samplePages = {
+    "claude-code.md": "# Claude Code\n\n## Install\n\n```sh\nclaude plugin marketplace add mksglu/context-mode\nclaude plugin install context-mode@context-mode\n```\n\n## Remove\n\n```sh\nclaude plugin marketplace remove context-mode\n```\n",
+    "kiro.md": "# Kiro\n\n## Install\n\n```sh\nnpm i -g context-mode\ncontext-mode setup --agents kiro\n```\n\n## Remove\n\n```sh\ncontext-mode setup --remove --agents kiro\n```\n",
+    "README.md": "# Install\n\n## Uninstall\n\n```sh\ncontext-mode setup --remove\nnpm rm -g context-mode\n```\n",
+  };
+  const sampleInstall = (o = {}) => [
+    "# Install Context Mode (Local OSS Plugin)", "",
+    o.guard ?? GUARD, "That command signs in to a Private AI Gateway account.", "",
+    "## Claude Code", "", "```sh", ...(o.claude ?? ["claude plugin marketplace add mksglu/context-mode", "claude plugin install context-mode@context-mode"]), "```", "",
+    "Remove:", "", "```sh", ...(o.claudeRemove ?? ["claude plugin marketplace remove context-mode"]), "```", "",
+    "## Kiro", "", "```sh", "npm i -g context-mode", "context-mode setup --agents kiro", ...(o.extra ?? []), "```", "",
+    "```sh", "context-mode setup --remove --agents kiro", "```", "",
+    "## Remove", "", "```sh", "context-mode setup --remove", "```", "",
+    o.gwOff ?? `Remove the Private AI Gateway: ${GW_OFF}.`, ...(o.more ?? []),
+    o.home ?? `${KEEP_HOME}: the Local OSS Plugin and the Private AI Gateway CLI both keep files there.`, "",
+  ].join("\n");
+
+  test("install-md: checkInstallMd passes a good sample and fails each gap (D-INSTALL-GUARD-1)", async () => {
+    const { checkInstallMd } = await import("../build/check-install-docs.mjs");
+    assert.equal(typeof checkInstallMd, "function", "build/check-install-docs.mjs exports checkInstallMd");
+    assert.deepEqual(checkInstallMd(sampleInstall(), samplePages), []);
+    const gaps = {
+      "no guard line": { guard: "Use the Gateway when you like." },
+      "no ~/.context-mode warning": { home: "Clean up as you like." },
+      "an agent install line is missing": { claude: ["claude plugin marketplace add mksglu/context-mode"] },
+      "an agent remove line is missing": { claudeRemove: [] },
+      "a fenced line that no docs/install page has": { extra: ["npm i -g context-mode@latest"] },
+      "the Gateway command in a fence": { extra: ["npx @context-mode/cli"] },
+      "logout before disconnect": { gwOff: "Remove the Private AI Gateway: `npx @context-mode/cli logout`, then `npx @context-mode/cli disconnect`." },
+      "the Gateway command on a line that is not the guard or the removal": { more: ["Or run `npx @context-mode/cli` to get the Gateway."] },
+    };
+    for (const [why, o] of Object.entries(gaps)) assert.ok(checkInstallMd(sampleInstall(o), samplePages).length > 0, `${why} must fail`);
+    assert.ok(checkInstallMd(sampleInstall(gaps["an agent install line is missing"]), samplePages).join("\n").includes("claude-code"), "the miss names the agent page");
+  });
+
+  test("install-md: the root install.md names the Local OSS Plugin and carries every agent's own install and remove lines from docs/install (D-INSTALL-GUARD-1)", async () => {
+    const { checkInstallMd } = await import("../build/check-install-docs.mjs");
+    assert.ok(existsSync(path.join(REPO, "install.md")), "the repo root has install.md");
+    const text = read("install.md");
+    assert.equal(text.split("\n")[0], "# Install Context Mode (Local OSS Plugin)");
+    for (const need of [GUARD, KEEP_HOME, GW_OFF, "context-mode setup --remove", "docs/install/README.md#uninstall", "Private AI Gateway"]) assert.ok(text.includes(need), `install.md lacks ${need}`);
+    const pages = Object.fromEntries(readdirSync(path.join(REPO, "docs", "install")).filter((f) => f.endsWith(".md")).map((f) => [f, read("docs", "install", f)]));
+    assert.deepEqual(checkInstallMd(text, pages), []);
+    // Every agent's native install line, word for word (the 11 pages).
+    for (const [id, [install]] of Object.entries(NATIVE)) for (const cmd of install) assert.ok(text.includes(cmd), `install.md lacks ${cmd} (${id})`);
+    for (const id of FALLBACK) assert.ok(text.includes(`context-mode setup --agents ${id}`), `install.md lacks the npm route for ${id}`);
+    // The checker's default run and the simple-line rules cover install.md.
+    assert.ok(docFiles(REPO).map((f) => path.relative(REPO, f)).includes("install.md"), "docFiles includes install.md");
+  });
+
+  test("install-md: the docs/install Uninstall section keeps ~/.context-mode and removes the Gateway with disconnect, then logout (D-INSTALL-GUARD-1)", () => {
+    const text = read("docs", "install", "README.md");
+    const start = text.indexOf("\n## Uninstall\n");
+    assert.ok(start >= 0, "docs/install/README.md has ## Uninstall");
+    const rest = text.slice(start + 1);
+    const section = rest.slice(0, rest.indexOf("\n## ", 3));
+    assert.ok(section.includes(KEEP_HOME), "the Uninstall section warns: never rm -rf ~/.context-mode");
+    const off = section.indexOf("npx @context-mode/cli disconnect");
+    const out = section.indexOf("npx @context-mode/cli logout");
+    assert.ok(off >= 0 && out > off, "the Uninstall section removes the Gateway with disconnect, then logout");
   });
 
   // Z-WIN-6, D-WIN-ZCODE-HOME-1: ZCode has no Windows page of its own; the install page must say where the files go on Windows.
@@ -424,7 +553,7 @@ describe("ADR-0023 no v1 text in docs", { concurrency: CONC }, () => {
 
   test("v1-out: the file list covers README, install docs, prompts and issue templates, not benchmarks or docs/architecture", () => {
     const files = v1FreeFiles(REPO).map((f) => path.relative(REPO, f).split(path.sep).join("/"));
-    for (const must of ["README.md", "docs/install/README.md", "docs/install/codex.md", "src/prompt/instructions.md", ".github/ISSUE_TEMPLATE/bug.yml", "e2e/golden/cli/help-main.txt"]) assert.ok(files.includes(must), must);
+    for (const must of ["README.md", "install.md", "docs/install/README.md", "docs/install/codex.md", "src/prompt/instructions.md", ".github/ISSUE_TEMPLATE/bug.yml", "e2e/golden/cli/help-main.txt"]) assert.ok(files.includes(must), must);
     assert.ok(files.every((f) => !f.startsWith("bench/evidence/") && !f.startsWith("docs/architecture/")), files.join(","));
   });
 

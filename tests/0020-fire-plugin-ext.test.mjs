@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { spawn, execFileSync, spawnSync } from "node:child_process";
 import { openSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { devNull, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { runDoctor, runSetup } from "../src/setup/index.ts";
 
@@ -68,14 +68,35 @@ describe("ADR-0020 fire, plugin and extension hosts", { concurrency: CONC }, () 
     const OC2_BIN = OC2_DIR ? join(OC2_DIR, "node_modules", "@opencode", "cli", "bin", "opencode.exe") : undefined;
     let hasOpencode2 = false;
     if (OC2_BIN) { try { execFileSync(OC2_BIN, ["--version"], { stdio: "ignore" }); hasOpencode2 = true; } catch { hasOpencode2 = false; } }
-    const HOST_1 = { bin: "opencode", tool: "bash", args: [] };
+    // D-OC119-START-1: OpenCode 1.19 runs an npm install (Arborist reify) of @opencode-ai/plugin@1.19.5 into the config dir
+    // before init when the config has a plugin entry and the dir has no node_modules, or its package-lock does not list the
+    // dependency. That install took 55-70 s locally and passed the 150 s kill on CI. The seed (package.json, lock and an empty
+    // node_modules) makes the host see the dependency as installed and skip the install; our plugin imports nothing from it.
+    const HOST_1 = { bin: "opencode", tool: "bash", args: [], seed: { "@opencode-ai/plugin": "1.19.5" } };
     const HOST_2 = { bin: OC2_BIN, tool: "shell", args: ["--standalone", "--auto", "--print-logs", "--log-level", "info"] };
 
     /** Runs opencode once; returns the content of the tool message the model got on its second request. */
     async function run(cmd, pluginEntry) { return (await runHost(cmd, pluginEntry, HOST_1)).out; }
 
+    // D-OC-NO-OUTPUT-RERUN-1: on a loaded CI runner the host's own shell tool lost the child stdout and sent the model
+    // HOST_NO_OUTPUT (9 red jobs on 8 shas), also in the control run with no plugin loaded. Then the host runs again, up to
+    // HOST_RUNS times in all; every assertion stays the same. A plugin that blanks the output gives HOST_NO_OUTPUT in every
+    // run and still fails.
+    const HOST_NO_OUTPUT = "(no output)";
+    const HOST_RUNS = 3;
+
     /** The same run for a host row: the tool text, the tool names of the first model request, and the host log. */
     async function runHost(cmd, pluginEntry, host) {
+      let r;
+      for (let k = 1; k <= HOST_RUNS; k++) {
+        r = await runHostOnce(cmd, pluginEntry, host);
+        if (r.out.trim() !== HOST_NO_OUTPUT) return { ...r, runs: k };
+        process.stderr.write(`opencode fire: run ${k}/${HOST_RUNS} of ${host.bin} gave the model ${JSON.stringify(HOST_NO_OUTPUT)} for ${JSON.stringify(cmd)}\n`);
+      }
+      return { ...r, runs: HOST_RUNS };
+    }
+
+    async function runHostOnce(cmd, pluginEntry, host) {
       const d = mkdtempSync(join(tmpdir(), "cm-ocfire-"));
       const work = join(d, "work");
       const home = join(d, "home");
@@ -91,9 +112,16 @@ describe("ADR-0020 fire, plugin and extension hosts", { concurrency: CONC }, () 
         provider: { fake: { npm: "@ai-sdk/openai-compatible", name: "fake", options: { baseURL: `http://127.0.0.1:${port}/v1`, apiKey: "x" }, models: { "fake-model": { name: "fake-model", tool_call: true, limit: { context: 200000, output: 8000 } } } } },
         model: "fake/fake-model", autoupdate: false, plugin: [pluginEntry],
       }));
+      if (host.seed) {
+        const cfg = join(home, ".config", "opencode");
+        writeFileSync(join(cfg, "package.json"), JSON.stringify({ dependencies: host.seed }));
+        writeFileSync(join(cfg, "package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages: { "": { dependencies: host.seed } } }));
+        mkdirSync(join(cfg, "node_modules"));
+      }
       const env = { ...process.env, PWD: work, HOME: home, XDG_CONFIG_HOME: join(home, ".config"), XDG_DATA_HOME: join(home, ".local", "share"), XDG_CACHE_HOME: join(home, ".cache"), XDG_STATE_HOME: join(home, ".local", "state"), OPENCODE_DISABLE_MODELS_FETCH: "1", OPENCODE_DISABLE_AUTOUPDATE: "1" };
       await new Promise((resolveRun) => {
-        const debug = process.env.CM_OC_DEBUG ? ["--print-logs", "--log-level", "INFO"] : [];
+        // D-OC-HOST-LOG-1: always print host logs to the log file, so a run with 0 model requests shows why.
+        const debug = ["--print-logs", "--log-level", "INFO"];
         const args = ["run", ...(host.args.length ? host.args : debug), "-m", "fake/fake-model", "show the log"];
         const c = spawn(host.bin, args, { cwd: work, env, stdio: ["ignore", openSync(logFile, "w"), openSync(logFile, "a")] });
         const t = setTimeout(() => c.kill("SIGKILL"), 150000);
@@ -101,6 +129,8 @@ describe("ADR-0020 fire, plugin and extension hosts", { concurrency: CONC }, () 
       });
       srv.close();
       const log = existsSync(logFile) ? readFileSync(logFile, "utf8") : "";
+      // D-OC-HOST-LOG-1: when the model got no tool message, the host log is the only witness (it is deleted with the temp dir).
+      if (bodies.length < 2) process.stderr.write("opencode fire: " + host.bin + " made " + bodies.length + " model request(s); host log tail:\n" + log.slice(-3000) + "\n");
       rmSync(d, { recursive: true, force: true });
       // opencode also sends side requests (title); the one that carries the tool result is the one to read
       const tools = bodies.flatMap((b) => JSON.parse(b).messages.filter((m) => m.role === "tool"));
@@ -140,6 +170,21 @@ describe("ADR-0020 fire, plugin and extension hosts", { concurrency: CONC }, () 
       for (const n of ["ctx_execute", "ctx_search", "ctx_stats"]) assert.ok(r.toolNames.includes(n), n + " listed: " + r.toolNames.join(","));
       assert.ok(r.out.includes("ctx_execute"), r.out.slice(0, 400));
       assert.ok(r.out.length < 4000, "the model got " + r.out.length + " bytes, not the file");
+    });
+    // D-R54-OC-REPLACE-1 (#1347): a large output that runs (not a whole-file cat) comes back replaced. Red before the fix:
+    // the model got the whole grep output (208000 bytes) on both hosts.
+    const GREP = "grep lorem big.log";
+    test("D-R54-OC-REPLACE-1: OpenCode 1.19 runs a large grep and the model gets the replace, not the output", opts, async () => {
+      const b = buildPlugin();
+      const r = await runHost(GREP, b.plugin, HOST_1);
+      assert.ok(r.out.includes("ctx_search"), r.out.slice(0, 400));
+      assert.ok(r.out.length < 20000, "the model got " + r.out.length + " bytes, not the replace");
+    });
+    test("D-R54-OC-REPLACE-1: OpenCode 2 runs a large grep and the model gets the replace in result.content", opts2, async () => {
+      const b = buildPlugin();
+      const r = await runHost(GREP, b.out, HOST_2);
+      assert.ok(r.out.includes("ctx_search"), r.out.slice(0, 400));
+      assert.ok(r.out.length < 20000, "the model got " + r.out.length + " bytes, not the replace");
     });
     test.after?.(() => { if (built) rmSync(built.out, { recursive: true, force: true }); });
   });

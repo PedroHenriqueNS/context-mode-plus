@@ -2,9 +2,13 @@
 // metaGet/metaSet/metaTake (DEVIATIONS D-M1-7), ADR-0002 decisions 2-3, impl/02 A-S3,
 // DEVIATIONS D-M1-T5-1.
 // D-CI-PERF-3: node:fs through getBuiltinModule; a static ESM import of node:fs also loads fs/promises, readline and streams.
-const { existsSync, linkSync, mkdirSync, rmSync } = process.getBuiltinModule("node:fs") as typeof import("node:fs");
+const { existsSync, linkSync, mkdirSync, renameSync, rmSync, statSync } = process.getBuiltinModule("node:fs") as typeof import("node:fs");
 import type { DatabaseSync } from "node:sqlite";
 import {
+  DB_CLAIM_BUSY_CODES,
+  DB_LINK_DENIED_CODES,
+  DB_PUBLISH_CLAIM_SUFFIX,
+  DB_PUBLISH_POLL_MS,
   DB_SHM_SUFFIX,
   DB_TIMEOUT_MS,
   DB_TMP_SUFFIX,
@@ -17,8 +21,9 @@ import {
 } from "../contracts/constants.ts";
 import { CtxError } from "../contracts/errors.ts";
 import type { DbHandle, ProjectContext } from "../contracts/types.ts";
-import { applyMigrations } from "./schema.ts";
+import { applyMigrations, readable } from "./schema.ts";
 import { openReadOnlyHandle } from "./open-read.ts";
+import { markPending, settled } from "./deferred.ts";
 
 export type { DbHandle } from "../contracts/types.ts";
 
@@ -62,6 +67,42 @@ function readUserVersion(raw: DatabaseSync): number {
   return row.user_version;
 }
 
+function errCode(err: unknown): string {
+  return (err as NodeJS.ErrnoException).code ?? "";
+}
+
+// D-1385-NOLINK-1: publish for a file system with no hard links (Android f2fs: link() is EACCES).
+// mkdir is atomic everywhere, so one creator holds `<db>.publish`; it alone renames its finished temp
+// file into place, and only while context.db is still missing. A creator that lost the claim waits
+// (bounded by DB_TIMEOUT_MS, like the busy handler) until the file is there or the claim is free.
+// A claim older than the whole wait is left by a killed creator: remove it and fail this one open;
+// the next open publishes. So a second creator never replaces the file another server has open.
+function publishWithoutLink(tmp: string, path: string): void {
+  const claim = path + DB_PUBLISH_CLAIM_SUFFIX;
+  const start = Date.now();
+  for (;;) {
+    if (existsSync(path)) return;
+    try {
+      mkdirSync(claim);
+    } catch (err) {
+      if (!DB_CLAIM_BUSY_CODES.includes(errCode(err))) throw err;
+      if (Date.now() - start < DB_TIMEOUT_MS) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, DB_PUBLISH_POLL_MS);
+        continue;
+      }
+      const held = statSync(claim, { throwIfNoEntry: false });
+      if (held !== undefined && held.mtimeMs < start) rmSync(claim, { recursive: true, force: true });
+      throw new Error(`context.db was not published within ${DB_TIMEOUT_MS} ms: ${claim} was held; open again`);
+    }
+    try {
+      if (!existsSync(path)) renameSync(tmp, path);
+    } finally {
+      rmSync(claim, { recursive: true, force: true });
+    }
+    return;
+  }
+}
+
 // D-M2-CI-3: a missing DB is built under a private temp name (WAL switch + DDL, no other
 // connection can see it), then published with linkSync, which fails with EEXIST if another server
 // won. `PRAGMA journal_mode = WAL` needs an exclusive lock that SQLite takes without calling the
@@ -73,14 +114,19 @@ function createAtomically(sqlite: SqliteModule, path: string): void {
   try {
     const raw = new sqlite.DatabaseSync(tmp, { timeout: DB_TIMEOUT_MS });
     try {
-      applyMigrations(raw, readUserVersion(raw));
+      // D-1501-BUN-VNODE-1: the temp name is new, so user_version is 0. No statement runs on this
+      // handle: under Bun 1.4.3 node:sqlite a prepared statement outlives close() and the next open
+      // of the published file fails with SQLITE_IOERR_VNODE ("disk I/O error").
+      applyMigrations(raw, 0, { privateFile: true });
     } finally {
       raw.close(); // last connection: SQLite checkpoints and removes the temp -wal/-shm
     }
     try {
       linkSync(tmp, path);
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      const code = errCode(err);
+      if (DB_LINK_DENIED_CODES.includes(code)) publishWithoutLink(tmp, path);
+      else if (code !== "EEXIST") throw err;
     }
   } finally {
     for (const suffix of ["", DB_WAL_SUFFIX, DB_SHM_SUFFIX]) rmSync(tmp + suffix, { force: true });
@@ -88,12 +134,14 @@ function createAtomically(sqlite: SqliteModule, path: string): void {
 }
 
 // Read-write open + migrations (impl/02 §6.1 steps 5-7). Closes the handle on any error.
-function openWritable(sqlite: SqliteModule, path: string): DatabaseSync {
+// D-1457-HOOK-DEFER-3, D-1457-INPROC-DEFER-4: an open inside a hook or a ctx_* tool call skips a step that indexes the
+// existing rows (applyMigrations, inCall).
+function openWritable(sqlite: SqliteModule, path: string, inCall: boolean): DatabaseSync {
   let raw: DatabaseSync | null = null;
   try {
     if (!existsSync(path)) createAtomically(sqlite, path);
     raw = new sqlite.DatabaseSync(path, { timeout: DB_TIMEOUT_MS });
-    applyMigrations(raw, readUserVersion(raw));
+    applyMigrations(raw, readUserVersion(raw), { inCall });
     return raw;
   } catch (err) {
     if (raw) raw.close();
@@ -101,12 +149,13 @@ function openWritable(sqlite: SqliteModule, path: string): DatabaseSync {
   }
 }
 
-// Read-only open (D-M1-T5-1): never migrates; a schema other than SCHEMA_VERSION is SCHEMA_STALE.
+// Read-only open (D-M1-T5-1): never migrates; a schema no read works on is SCHEMA_STALE. D-1457-INPROC-DEFER-4: a store
+// whose only pending steps build an index (left so by a hook or a ctx_* call) reads as it is.
 function openReadOnly(sqlite: SqliteModule, path: string): DatabaseSync {
   const raw = openReadOnlyHandle(sqlite, path); // D-R44-OC-SQLITE-RO-1
   try {
     const found = readUserVersion(raw);
-    if (found !== SCHEMA_VERSION) throw new CtxError("SCHEMA_STALE", { found, want: SCHEMA_VERSION });
+    if (!readable(found)) throw new CtxError("SCHEMA_STALE", { found, want: SCHEMA_VERSION });
     return raw;
   } catch (err) {
     raw.close();
@@ -114,14 +163,20 @@ function openReadOnly(sqlite: SqliteModule, path: string): DatabaseSync {
   }
 }
 
-export async function openDb(project: ProjectContext, opts?: { readOnly?: boolean }): Promise<DbHandle> {
+// inCall: the open runs inside a ctx_* tool call, so it stops before a step that indexes the existing rows (D-1457-INPROC-DEFER-4).
+// D-1457-AFTER-REPLY-1: it also waits for this process's build of the store and names the store for the build that runs
+// after the reply (store/deferred.ts, buildAfterReply). inHook: a hook stops there too, but never waits for that build
+// (it spools on a busy lock, D-1401-SPOOL-1). A plain open (the owner opens, the doctor heal) runs every step.
+export async function openDb(project: ProjectContext, opts?: { readOnly?: boolean; inCall?: boolean; inHook?: boolean }): Promise<DbHandle> {
   // Step 1: Node version gate.
-  if (isBelow(process.version, NODE_MIN)) throw new CtxError("NODE_TOO_OLD", { v: process.version });
+  if (isBelow(process.version, NODE_MIN)) throw new CtxError("NODE_TOO_OLD", { v: process.version, file: process.execPath });
   const sqlite = await loadSqlite();
 
   // Steps 2-3: the project dir and DB path come from ProjectContext (resolve.ts built them).
   mkdirSync(project.projectDir, { recursive: true });
   const path = project.dbPath;
+  const inCall = opts?.inCall === true && opts.readOnly !== true;
+  if (inCall) await settled(path);
 
   // Step 4: main file gone but a WAL/SHM sibling left behind -> hard error, no recreate (ADR-0002 §3).
   // Siblings first, main file second (D-M3-F-2): SQLite makes a sibling only after the main file
@@ -136,10 +191,17 @@ export async function openDb(project: ProjectContext, opts?: { readOnly?: boolea
     let raw: DatabaseSync;
     if (opts?.readOnly === true) {
       // A read-only open cannot create the file; the first open of a project creates it once.
-      if (!existsSync(path)) openWritable(sqlite, path).close();
+      if (!existsSync(path)) openWritable(sqlite, path, false).close();
       raw = openReadOnly(sqlite, path);
     } else {
-      raw = openWritable(sqlite, path);
+      raw = openWritable(sqlite, path, opts?.inHook === true || inCall);
+      if (inCall || opts?.inHook === true) {
+        const at = readUserVersion(raw);
+        if (inCall && at < SCHEMA_VERSION) markPending(path, at);
+        // #1597 D-1597-REBUILD-DEFER-1: the open stopped before a step that rebuilds the chunk tables; no read or write
+        // works on this version. A hook spools (isBusy); a plain open or the after-reply build runs the steps.
+        if (!readable(at)) { raw.close(); throw new CtxError("STORE_MIGRATING", { found: at, want: SCHEMA_VERSION }); }
+      }
     }
     return { raw, projectKey: project.projectKey, path, ...(opts?.readOnly === true ? { readOnly: true } : {}) };
   } catch (err) {
@@ -151,7 +213,10 @@ export async function openDb(project: ProjectContext, opts?: { readOnly?: boolea
 
 // ADR-0002 decision 2: every write transaction starts BEGIN IMMEDIATE. No retry loop on top of
 // DB_TIMEOUT_MS; a SQLITE_BUSY from BEGIN propagates unchanged (impl/02 §6.2).
+// D-WIN-EXIT-1: inside an open transaction fn joins it, as the meta writes do (inWrite): the caller's BEGIN IMMEDIATE
+// holds the lock, one COMMIT (one WAL fsync) ends the burst, and the caller rolls back on a throw.
 export function withWrite<T>(db: DbHandle, fn: (db: DbHandle) => T): T {
+  if (db.raw.isTransaction) return fn(db);
   db.raw.exec("BEGIN IMMEDIATE");
   try {
     const result = fn(db);
@@ -166,7 +231,8 @@ export function withWrite<T>(db: DbHandle, fn: (db: DbHandle) => T): T {
   }
 }
 
-// Every server checkpoints on its own close, no election (impl/02 §6.3). Never throws.
+// A writer checkpoints on its own close, no election (impl/02 §6.3). Never throws. The server's exit path skips
+// closeDb (D-WIN-EXIT-1): its FULL-synced WAL is durable and the next open replays it.
 // PASSIVE, never TRUNCATE: owner main rule (D-NO-TRUNCATE-1). PASSIVE never waits on readers.
 // D-CKPT-LAT-1: a read-only handle wrote nothing, so it has nothing to checkpoint; the writers checkpoint their own WAL.
 export function closeDb(db: DbHandle): void {

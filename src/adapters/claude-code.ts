@@ -13,6 +13,9 @@ const POWERSHELL_TOOL = "PowerShell";
 const SHELL_CANONICAL = "Bash";
 
 const CLAUDE_SHAPE_EVENTS: readonly CanonicalEventName[] = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse"]; // impl/10 §1.4
+// D-1408-CC-FAILURE-1 (#1408, ADR-0009 §1): Claude Code also registers PostToolUseFailure, so a failed host tool gets
+// its toolerr row. Payload from the Claude Code 2.1.274 binary: tool_name, tool_input, tool_use_id, error, is_interrupt.
+export const FAILURE_EVENT = "PostToolUseFailure";
 const MCP_PREFIX = "mcp__";
 const MCP_SEP = "__";
 
@@ -48,8 +51,20 @@ function outputOf(resp: unknown): string {
   if (typeof resp === "object" && resp !== null && !Array.isArray(resp)) {
     const slot = textSlot(resp as Record<string, unknown>);
     if (slot !== null) return slot.text;
+    // D-1456-CC-EDIT-1 (#1456): Edit and Write carry originalFile, the whole pre-edit file, which the model never sees.
+    // The output the model sees is every other field; ADR-0009 §1 keeps the path and ok/fail of the edit row.
+    const { originalFile, ...seen } = resp as Record<string, unknown>;
+    if (typeof originalFile === "string") return JSON.stringify(seen);
   }
   return JSON.stringify(resp);
+}
+
+// D-1453-CC-EDIT-BYTES-1: Claude Code 2.1.274 Edit output {filePath, oldString, newString, originalFile, structuredPatch, ...}
+// and Write output {type: "create"|"update", filePath, content, structuredPatch, originalFile}. null for any other shape.
+function editConfirmation(r: Record<string, unknown>): string | null {
+  if (typeof r.filePath !== "string" || !("originalFile" in r) || !("structuredPatch" in r)) return null;
+  if (r.type === "create") return "File created successfully at: " + r.filePath;
+  return "The file " + r.filePath + " has been updated successfully.";
 }
 
 // D-CC-SHAPE-1 (#1304): Claude Code checks updatedToolOutput against the tool's own output schema and keeps the
@@ -130,6 +145,12 @@ function readResult(resp: unknown): ToolResultInfo {
   const text = outputOf(resp);
   const isError = typeof resp === "object" && resp !== null && (resp as { is_error?: unknown }).is_error === true;
   const info: ToolResultInfo = { isError, bytes: Buffer.byteLength(text), text };
+  // D-1453-CC-EDIT-BYTES-1 (#1453): the model gets only the Edit/Write confirmation line (Claude Code 2.1.274 binary),
+  // so that line is what the row counts as sent; the row body stays the D-1456-CC-EDIT-1 fields.
+  if (typeof resp === "object" && resp !== null && !Array.isArray(resp)) {
+    const confirm = editConfirmation(resp as Record<string, unknown>);
+    if (confirm !== null) info.bytes = Buffer.byteLength(confirm);
+  }
   // D-CC-SHAPE-1: an object the replace can rebuild keeps its shape; any other non-Bash object stays as the host made it.
   if (typeof resp === "object" && resp !== null && !Array.isArray(resp) && isShellShape(resp)) info.shape = resp as Record<string, unknown>; // D-R33-CC-SHELL-1
   if (typeof resp === "object" && resp !== null && !Array.isArray(resp) && !isShellShape(resp)) {
@@ -181,7 +202,7 @@ export function decodeClaudeShape(raw: unknown, agent: AgentId, ownPrefix: strin
 // output is an object {stdout, stderr, interrupted}, so a bare string never reached the model.
 // D-R33-CC-SHELL-1 (claude-code-1): the shell replace is the host's own object with stdout and stderr swapped, so
 // interrupted, returnCodeInterpretation and the rest reach the model as the host made them. The persisted-output fields go:
-// the replace is the whole output now.
+// the replace stands for the whole output, and its pointer names the file (D-CC-POINTER-6, PERSISTED_FILE_LINE).
 function replaceShape(ev: CanonicalHookEvent, output: string): unknown {
   const shape = ev.result?.shape;
   if (ev.tool?.canonicalName === "Bash") {
@@ -206,6 +227,8 @@ export function encodeClaudeShape(ev: CanonicalHookEvent, d: Decision, hasReplac
       return out({ additionalContext: d.text });
     case "deny":
       return out({ permissionDecision: "deny", permissionDecisionReason: d.rewritten === undefined ? d.reason : d.rewritten + "\n" + d.reason });
+    case "ask": // D-1465-CC-ASK-1: Claude Code shows its own ask prompt
+      return out({ permissionDecision: "ask", permissionDecisionReason: d.reason });
     case "replace":
       return hasReplace && ev.event === "PostToolUse" ? out({ updatedToolOutput: replaceShape(ev, d.output) }) : { stdout: "", exitCode: 0 };
   }
@@ -241,7 +264,16 @@ function requireFields(raw: unknown): void {
 
 export function decode(raw: unknown): CanonicalHookEvent {
   requireFields(raw);
-  const ev = decodeClaudeShape(raw, "claude-code", TOOL_NAME_PREFIX, CLAUDE_SOURCES);
+  const failure = typeof raw === "object" && raw !== null && !Array.isArray(raw) && (raw as Record<string, unknown>).hook_event_name === FAILURE_EVENT;
+  const payload = failure ? { ...(raw as Record<string, unknown>), hook_event_name: "PostToolUse" } : raw;
+  const ev = decodeClaudeShape(payload, "claude-code", TOOL_NAME_PREFIX, CLAUDE_SOURCES);
+  // D-1408-CC-FAILURE-1: canonical PostToolUse with isError and the error text, as qwen and zcode (D-M3-A2-1). keep: the
+  // host takes only additionalContext on this event, so the error reaches the model as the host made it.
+  if (failure) {
+    const error = (raw as Record<string, unknown>).error;
+    const text = typeof error === "string" ? error : error === undefined ? "" : JSON.stringify(error);
+    ev.result = { isError: true, bytes: Buffer.byteLength(text), text, keep: true };
+  }
   // D-CC-PWSH-1: PowerShell keeps its native name and is decided, replaced and encoded as canonical Bash.
   if (ev.tool !== undefined && ev.tool.name === POWERSHELL_TOOL) ev.tool.canonicalName = SHELL_CANONICAL;
   // D-FU-RF-DECODE-1 defaults. cwd: the project dir Claude Code sets for its hooks, else the hook's own cwd.

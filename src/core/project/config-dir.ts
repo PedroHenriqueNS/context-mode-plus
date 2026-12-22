@@ -2,8 +2,8 @@
 // The one config-dir reader: every module gets ~/.context-mode from here, none reads HOME again.
 // D-CI-PERF-3: node:fs through getBuiltinModule; a static ESM import of node:fs also loads fs/promises, readline and streams.
 const { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync } = process.getBuiltinModule("node:fs") as typeof import("node:fs");
-import { basename, dirname, join, posix, resolve, win32 } from "node:path";
-import { AGENT_HOME_DIR, UPGRADE_HOST_COMMAND, APPDATA_ENV, CONFIG_TOML_FILE, SETUP_BACKUP_DIR_NAME, SETUP_MANIFEST_FILE, CLAUDE_CONFIG_DIR_ENV, CODEX_HOME_ENV, COPILOT_HOME_ENV, GEMINI_CLI_HOME_ENV, DATA_DIR_ENV, DATA_ROOT, HOST_PLUGINS_DIR_NAME, PLUGIN_CACHE_DIR_NAME, KIRO_HOME_ENV, OPENCODE_CONFIG_DIR_ENV, PI_AGENT_DIR, PI_AGENT_DIR_ENV, VSCODE_USER_DIR_SEGMENTS, XDG_CONFIG_HOME_ENV } from "../contracts/constants.ts";
+import { basename, dirname, isAbsolute, join, posix, resolve, win32 } from "node:path";
+import { AGENT_HOME_DIR, UPGRADE_HOST_COMMAND, NPM_ROUTE_UPDATE, PLUGIN_ROUTE_AGENTS, OPENCODE1_UPDATE_COMMAND, OPENCODE1_INSTALL_COMMAND, NATIVE_INSTALL, APPDATA_ENV, CONFIG_TOML_FILE, SETUP_BACKUP_DIR_NAME, SETUP_MANIFEST_FILE, CLAUDE_CONFIG_DIR_ENV, CODEX_HOME_ENV, COPILOT_HOME_ENV, GEMINI_CLI_HOME_ENV, DATA_DIR_ENV, DATA_ROOT, HOST_PLUGINS_DIR_NAME, PLUGIN_CACHE_DIR_NAME, KIRO_HOME_ENV, OMP_APP_DIR, OMP_PLUGINS_DIR, OPENCODE_CONFIG_DIR_ENV, PI_AGENT_DIR, PI_AGENT_DIR_ENV, PI_CONFIG_DIR_ENV, VSCODE_USER_DIR_SEGMENTS, XDG_CACHE_HOME_ENV, XDG_CONFIG_HOME_ENV, XDG_DATA_HOME_ENV, OPENCODE_CACHE_HOME_SEGS } from "../contracts/constants.ts";
 import { CtxError } from "../contracts/errors.ts";
 
 /** The one home rule. An empty value counts as unset; null when nothing is set (D-M3-F-8).
@@ -143,12 +143,23 @@ export function claudeProfileEnv(env: NodeJS.ProcessEnv, platform: NodeJS.Platfo
 }
 
 /** #1338: the agent's own update command; for Claude Code each `claude` command carries the profile words, so a copied line reaches that profile.
- *  One rule for ctx_upgrade and doctor D1. */
-export function hostUpdateCommand(agent: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): string {
+ *  One rule for ctx_upgrade and doctor D1. hostMajor 1 on OpenCode is the 1.19 line (D-1482-OC1-UPDATE-1). */
+/** bundleDir: the running bundle. #1598 D-1598-ZCODE-UPDATE-1, #1599 D-1599-CODEX-UPDATE-TRUST-1: ZCode and Codex keep a
+ *  marketplace plugin in <home>/plugins/cache/...; a bundle in no plugins/cache dir is the npm route (npm, then setup). */
+export function hostUpdateCommand(agent: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform, hostMajor?: number, bundleDir?: string): string {
+  if (agent === "opencode" && hostMajor === 1) return OPENCODE1_UPDATE_COMMAND;
+  if (bundleDir !== undefined && PLUGIN_ROUTE_AGENTS.has(agent) && codexPluginHomeOf(bundleDir) === null) return NPM_ROUTE_UPDATE(agent);
   const cmd = UPGRADE_HOST_COMMAND[agent as keyof typeof UPGRADE_HOST_COMMAND];
   if (agent !== "claude-code") return cmd;
   const profile = claudeProfileEnv(env, platform);
   return profile === "" ? cmd : cmd.split(" && ").map((c) => profile + c).join(" && ");
+}
+
+/** D-1549-OC1-INSTALL-1 (#1549): the agent's own install commands (NATIVE_INSTALL); hostMajor 1 on OpenCode is the 1.19
+ *  line, as in hostUpdateCommand. */
+export function hostInstallCommands(agent: string, hostMajor?: number): readonly string[] {
+  if (agent === "opencode" && hostMajor === 1) return [OPENCODE1_INSTALL_COMMAND];
+  return NATIVE_INSTALL[agent] ?? [];
 }
 
 /** D-WIN-OPENCODE-DIR-1: the dir OpenCode reads opencode.json and skills/ from: $OPENCODE_CONFIG_DIR when set and not
@@ -162,11 +173,49 @@ export function opencodeDirOf(env: NodeJS.ProcessEnv, home: string): string {
   return join(home, ...AGENT_HOME_DIR.opencode);
 }
 
+/** D-1494-OC119-BARE-NATIVE-1: OpenCode's cache dir (xdg-basedir, as for opencodeDirOf): $XDG_CACHE_HOME/opencode when set
+ *  and not empty, else <home>/.cache/opencode. OpenCode 1.19 installs a bare npm plugin entry into <it>/packages. */
+export function opencodeCacheDirOf(env: NodeJS.ProcessEnv, home: string): string {
+  const name = AGENT_HOME_DIR.opencode[AGENT_HOME_DIR.opencode.length - 1];
+  const xdg = env[XDG_CACHE_HOME_ENV];
+  return xdg !== undefined && xdg !== "" ? join(xdg, name) : join(home, ...OPENCODE_CACHE_HOME_SEGS, name);
+}
+
 /** D-WIN-PIDIR-1: the dir Pi reads settings.json from: $PI_CODING_AGENT_DIR when set and not empty (#1035), else
  *  <home>/.pi/agent. An empty value counts as unset, same rule as codexDirOf; `??` let "" win and gave a relative path. */
 export function piAgentDirOf(env: NodeJS.ProcessEnv, home: string): string {
   const dir = env[PI_AGENT_DIR_ENV];
   return dir !== undefined && dir !== "" ? dir : join(home, ...AGENT_HOME_DIR.pi, PI_AGENT_DIR);
+}
+
+/** #1415 D-OMP-STORE-PATH-1: OMP's config root, the same rule as OMP's own pi-utils dirs.ts (getBaseConfigRoot, 19.1.1):
+ *  <home>/$PI_CONFIG_DIR when set and not empty, else <home>/.omp. Setup, doctor, ctx_upgrade and uninstall read OMP paths only
+ *  through this file; agent detection never reads PI_CONFIG_DIR. Named profiles stay out (ADR-0026 non-goal). */
+export function ompConfigRootOf(env: NodeJS.ProcessEnv, home: string): string {
+  const dir = env[PI_CONFIG_DIR_ENV];
+  return dir !== undefined && dir !== "" ? join(home, dir) : join(home, ...AGENT_HOME_DIR.omp);
+}
+
+/** #1415 D-OMP-STORE-PATH-1: OMP's agent dir for config.yml and mcp.json: <OMP config root>/agent. XDG never moves it, and
+ *  PI_CODING_AGENT_DIR never selects these files (ADR-0026 decision 11). */
+export function ompAgentDirOf(env: NodeJS.ProcessEnv, home: string): string {
+  return join(ompConfigRootOf(env, home), PI_AGENT_DIR);
+}
+
+/** #1415 D-OMP-STORE-PATH-1: OMP's plugin store, OMP's own rule (dirs.ts DirResolver + getPluginsDir, 19.1.1):
+ *  $XDG_DATA_HOME/omp/plugins on linux and darwin when $XDG_DATA_HOME is set and not empty, $XDG_DATA_HOME/omp exists and
+ *  the agent dir is OMP's default (PI_CODING_AGENT_DIR unset, or resolving to <config root>/agent); else <config root>/plugins.
+ *  `platform` is a parameter so the rule is tested on every OS. */
+export function ompPluginsDirOf(env: NodeJS.ProcessEnv, home: string, platform: NodeJS.Platform = process.platform): string {
+  const root = ompConfigRootOf(env, home);
+  const xdg = env[XDG_DATA_HOME_ENV];
+  const agent = env[PI_AGENT_DIR_ENV];
+  const defaultAgent = agent === undefined || agent === "" || resolve(agent) === join(root, PI_AGENT_DIR);
+  if ((platform === "linux" || platform === "darwin") && defaultAgent && xdg !== undefined && xdg !== "") {
+    const app = join(xdg, OMP_APP_DIR);
+    if (existsSync(app)) return join(app, OMP_PLUGINS_DIR);
+  }
+  return join(root, OMP_PLUGINS_DIR);
 }
 
 /** D-WIN-VSCODE-MCP-1: the VS Code user-profile dir (default profile, holds mcp.json and settings.json). Rule of VS Code's
@@ -197,11 +246,19 @@ export function requireHomeDir(env: NodeJS.ProcessEnv, platform: NodeJS.Platform
   throw new CtxError("NO_HOME", { name: platform === "win32" ? "USERPROFILE" : "HOME" });
 }
 
+const HOME_MARK = "~"; // #1606: a CONTEXT_MODE_DATA_DIR of ~ or ~/x names the home dir
 /** #1318 (D-DATA-DIR-ENV-1): the data root. $CONTEXT_MODE_DATA_DIR when set and not empty (resolved to an absolute path),
  *  else <home>/.context-mode. Setup, the store, the hook error log and doctor all take it from here. */
 export function dataRootOf(env: NodeJS.ProcessEnv, home: string): string {
   const dir = env[DATA_DIR_ENV];
-  return dir !== undefined && dir !== "" ? resolve(dir) : join(home, DATA_ROOT.slice(1)); // DATA_ROOT is "~" + "/.context-mode"; join drops the lead "/"
+  if (dir === undefined || dir === "") return join(home, DATA_ROOT.slice(1)); // DATA_ROOT is "~" + "/.context-mode"; join drops the lead "/"
+  if (isAbsolute(dir)) return resolve(dir);
+  // #1606 D-1606-DATA-DIR-HOME-1: the server, the hooks and the CLI run in different cwds; a relative value (or ~, ~/x)
+  // is read under the home dir, one root for all of them. No home at all: the old cwd reading.
+  const base = home !== "" ? home : homeDirOf(env);
+  if (base === null) return resolve(dir);
+  const rest = dir === HOME_MARK ? "" : dir.startsWith(HOME_MARK + "/") || dir.startsWith(HOME_MARK + "\\") ? dir.slice(HOME_MARK.length + 1) : dir;
+  return resolve(base, rest);
 }
 
 /** impl/02 §4 steps 1-4: expand DATA_ROOT ("~/.context-mode", or $CONTEXT_MODE_DATA_DIR), create it if absent, return its realpath. */

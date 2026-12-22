@@ -4,7 +4,7 @@ Guide for any AI agent (or human) working on **context-mode-plus**.
 
 ## Project overview
 
-context-mode-plus is a public fork of [mksglu/context-mode](https://github.com/mksglu/context-mode), kept under the Elastic License 2.0. Since `2.1.7-plus.1` it is based on upstream 2.x, a full rewrite: an MCP server plus hooks for 10 coding agents, where code runs in a sandbox, large outputs are indexed in SQLite FTS5 (`node:sqlite`), and only the answer enters the model's context. The fork keeps upstream's tree and changes as little as possible: its own identity (Claude Code installs `context-mode@context-mode-plus` from this repo, and updates, release tags and issue reports point here), a newest-first `ctx_search` timeline, a gate that cannot reach the real `~/.claude`, and its living docs. See [docs/SUMMARY.md](docs/SUMMARY.md) for status and [docs/fork/README.md](docs/fork/README.md) for the upstream ↔ fork identity table.
+context-mode-plus is a public fork of [mksglu/context-mode](https://github.com/mksglu/context-mode), kept under the Elastic License 2.0. Since `2.1.7-plus.1` it is based on upstream 2.x, a full rewrite: an MCP server plus hooks for 11 coding agents, where code runs in a sandbox, large outputs are indexed in SQLite FTS5 (`node:sqlite`), and only the answer enters the model's context. The fork keeps upstream's tree and changes as little as possible: its own identity (Claude Code installs `context-mode@context-mode-plus` from this repo, and updates, release tags and issue reports point here), a newest-first `ctx_search` timeline, a gate that cannot reach the real `~/.claude`, and its living docs. See [docs/SUMMARY.md](docs/SUMMARY.md) for status and [docs/fork/README.md](docs/fork/README.md) for the upstream ↔ fork identity table.
 
 ## Tech stack
 
@@ -31,7 +31,7 @@ Architecture: upstream's [docs/architecture/](docs/architecture/) and [docs/how-
 
 ```bash
 npm install                     # dev tooling only; nothing from node_modules ships
-npm run build                   # node build/build.mjs --out release-out
+npm run build:release           # node build/build.mjs --out release-out (plain `npm run build` only stops a 1.x upgrade)
 npm run typecheck               # tsc --noEmit
 node scripts/gate.mjs --all     # build, tsc, unit tests, ci checks, e2e cases (temp HOME)
 node --test tests/<file>        # one test file

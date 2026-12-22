@@ -4,7 +4,7 @@
 import { after, before, describe, test } from "node:test";
 import { CONC } from "./_lib/concurrency.mjs";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync, chmodSync, readdirSync, renameSync, symlinkSync, unlinkSync, readlinkSync, cpSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync, chmodSync, readdirSync, renameSync, symlinkSync, unlinkSync, readlinkSync, cpSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -14,7 +14,7 @@ import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { createServer } from "node:http";
 import { unsupportedHostOf, unsupportedHostByName } from "../src/core/ops/unsupported-host.ts";
-import { issueTitle, summaryOf } from "../src/core/ops/doctor-issue.ts";
+import { buildIssueBody, environmentLine, issueTitle, runtimeInfo, summaryOf } from "../src/core/ops/doctor-issue.ts";
 import { checkDoubleFire, checkHostConfig, checkV1Leftovers, composeMatcher } from "../src/core/ops/doctor-config.ts";
 import { bundleDirOf, ownBundleDir } from "../src/core/ops/bundle-dir.ts";
 import { hostUpdateCommand } from "../src/core/project/config-dir.ts";
@@ -30,15 +30,21 @@ import { checkHookRoundTrip, codexHookJournaled, codexStopDetail, codexStopPaylo
 import { DDL } from "../src/core/store/schema.ts";
 import { healD8 } from "../src/core/ops/db-heal.ts";
 import { writeOwnerPid } from "../src/core/store/owners.ts";
+import { journalWriter } from "../src/core/journal/writer.ts";
+import { ownJournal } from "../src/core/journal/own-call.ts";
+import { ownCallRow } from "../src/core/journal/append.ts";
 import { CtxError, formatError } from "../src/core/contracts/errors.ts";
 import { buildReport } from "../src/core/ops/report.ts";
 import { verifySums } from "../src/core/ops/verify-sums.ts";
 import { ctxDoctor, d1UpdateCommand, runDoctorChecks } from "../src/core/tools/doctor.ts";
 import { ctxUpgrade, runUpgrade } from "../src/core/tools/upgrade.ts";
-import { buildRegistry, hookRunsCheck, runSetup } from "../src/setup/index.ts";
+import { resolvePluginRoot as resolvePluginRootOf } from "../src/core/ops/plugin-root.ts"; // ADR-0026 decision 8
+import { detectV1 } from "../src/core/ops/detect-v1.ts";
+import { buildRegistry, hookRunsCheck, runDoctor, runSetup } from "../src/setup/index.ts";
 import { codexRunDirOf, codexSetupHomeOf } from "../src/core/project/config-dir.ts";
 import { generateManifests } from "../build/manifests.ts";
 import { fakeCodexBin, trustedToml } from "./_lib/codex-fake.mjs";
+import { spawnBundle } from "../e2e/harness/mcp-client.mjs";
 
 // D-WIN-RM-RETRY-1 (same rule as D-M3-F-9 and tests 0002, 0007, 0009): retry the temp cleanup, and on win32 only keep a
 // folder that a child process still holds (EPERM) in the runner temp dir. Every other error still fails the test.
@@ -452,6 +458,39 @@ describe("ADR-0010 doctor D3, D4, D5b: host config, double fire, v1 leftovers", 
     }
   }
 
+  // #1555 (Claude Code 2.1.347, win32-x64, 2.2.21): the plugin's hooks/claude-code.json held each entry in exec form,
+  // "command": "node" plus "args": ["<root>/hook.mjs", "--agent", "claude-code"]. Claude Code runs that form (hooks docs: with
+  // `args`, `command` is the executable and `args` the argument vector, no shell), the hooks fired and setup said PASS, but
+  // D3 read only a one-string command and said "wrong: hook entries".
+  test("[#1555] doctor-config/D3 claude-code owns an exec-form hook entry (command node + args); another script or agent is not own", async (t) => {
+    const { generateManifests } = await import("../build/manifests.ts");
+    const base = tmp(t);
+    const out = path.join(base, "out");
+    mkdirSync(out);
+    generateManifests(out);
+    const shipped = JSON.parse(readFileSync(path.join(out, "hooks", "claude-code.json"), "utf8"));
+    const cases = [
+      [(root) => ({ command: "node", args: [path.join(root, "hook.mjs"), "--agent", "claude-code"] }), "PASS"],
+      [() => ({ command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/hook.mjs", "--agent", "claude-code"] }), "PASS"],
+      [(root) => ({ command: "C:\\Program Files\\nodejs\\node.exe", args: [path.join(root, "hook.mjs"), "--agent", "claude-code"] }), "PASS"],
+      [(root) => ({ command: "node", args: [path.join(root, "other.mjs"), "--agent", "claude-code"] }), "FAIL"],
+      [(root) => ({ command: "node", args: [path.join(root, "hook.mjs"), "--agent", "codex"] }), "FAIL"],
+    ];
+    for (const [i, [form, want]] of cases.entries()) {
+      const home = path.join(base, "home" + i);
+      const plugins = path.join(home, ".claude", "plugins");
+      const root = path.join(plugins, "cache", "context-mode", "context-mode", "2.2.21");
+      const hooks = {};
+      for (const [event, groups] of Object.entries(shipped.hooks)) {
+        hooks[event] = groups.map((g) => ({ ...g, hooks: g.hooks.map((h) => ({ type: h.type, timeout: 15, ...form(root) })) }));
+      }
+      put(path.join(root, "hooks", "claude-code.json"), JSON.stringify({ hooks }, null, 2));
+      put(path.join(plugins, "installed_plugins.json"), JSON.stringify({ version: 2, plugins: { "context-mode@context-mode": [{ scope: "user", installPath: root }] } }));
+      const d3 = checkHostConfig(getAdapter("claude-code"), { HOME: home, USERPROFILE: home }, home);
+      assert.equal(d3.status, want, `case ${i}: ${JSON.stringify(form(root))}: ${d3.detail}`);
+    }
+  });
+
   // D-OC2-D3-PLUGINS-1 (#1307, bhazard451, OpenCode 2.2.5 on Windows): "D3 PASS on an OpenCode 2.x plugin install".
   // The reporter's file: ~/.config/opencode/opencode.jsonc with "plugins": ["context-mode@2.0.1"].
   const OC2_CASES = [
@@ -482,6 +521,19 @@ describe("ADR-0010 doctor D3, D4, D5b: host config, double fire, v1 leftovers", 
     assert.equal(d3.status, "PASS", d3.detail);
   });
 
+  // D-R133-OC-JSONC-1 (#1497): setup 2.2.17 wrote opencode.json next to the user's opencode.jsonc. Real OpenCode 1.19.5
+  // (`opencode debug config --pure`) then loads mcp from both files and the plugin list of opencode.jsonc only, so our hooks never load.
+  test("[R133] doctor-config/D3 opencode: own entries only in opencode.json while opencode.jsonc sets its own plugin list is FAIL with the setup fix (#1497)", (t) => {
+    const home = tmp(t);
+    const dir = path.join(home, ".config", "opencode");
+    put(path.join(dir, "opencode.json"), JSON.stringify({ mcp: { "context-mode": { type: "local", command: ["node", path.join(bundle, "server.mjs"), "--agent", "opencode"], enabled: true } }, plugin: [bundle] }, null, 2));
+    put(path.join(dir, "opencode.jsonc"), '// my settings\n{\n  "$schema": "https://opencode.ai/config.json",\n  "plugin": ["@tarquinen/opencode-dcp@latest"], // keep me\n}\n');
+    const d3 = checkHostConfig(getAdapter("opencode"), { HOME: home, USERPROFILE: home }, home);
+    assert.equal(d3.status, "FAIL", d3.detail);
+    assert.ok(d3.detail.includes(path.join(dir, "opencode.jsonc")), d3.detail);
+    assert.ok(d3.fixCommand.startsWith("context-mode setup"), d3.fixCommand);
+  });
+
   test("[R49] doctor-config/D3 opencode: the project opencode.json lists the plugin is PASS (#1339)", (t) => {
     const home = tmp(t);
     const wt = tmp(t);
@@ -506,6 +558,37 @@ describe("ADR-0010 doctor D3, D4, D5b: host config, double fire, v1 leftovers", 
       assert.equal(d3.status, "PASS", d3.detail);
     });
   }
+
+  // D-R54-OC-PLUGINS-DIR-1 (#1349, OpenCode 2.2.6): `npm i --prefix ~/.config/opencode context-mode` plus
+  // ~/.config/opencode/plugins/context-mode/index.js = `export { default } from "context-mode/server";`, no opencode.json.
+  // OpenCode logs one "loading plugin" line for it; D3 said "wrong: MCP entry".
+  // A bare module name loads only when OpenCode finds node_modules/context-mode next to the file or above it (Node
+  // resolution); with no package, OpenCode logs "failed to load plugin ... Cannot find package 'context-mode'".
+  const OC_PKG = ["node_modules", "context-mode", "package.json"];
+  const OC_DIR = [
+    ["a plugins dir file that re-exports context-mode/server, no opencode.json", ["plugins", "context-mode", "index.js"], 'export { default } from "context-mode/server";\n', true, "PASS"],
+    ["a loose plugins dir file that imports context-mode", ["plugins", "cm.ts"], "import plugin from 'context-mode';\nexport default plugin;\n", true, "PASS"],
+    ["a plugins dir file of another plugin", ["plugins", "other", "index.js"], 'export { default } from "other-plugin/server"; // context-mode is better\n', true, "FAIL"],
+    ["a plugins dir file that re-exports context-mode/server with no node_modules/context-mode", ["plugins", "context-mode", "index.js"], 'export { default } from "context-mode/server";\n', false, "FAIL"],
+  ];
+  for (const [name, rel, text, installed, want] of OC_DIR) {
+    test(`[D-R54-OC-PLUGINS-DIR-1] doctor-config/D3 opencode: ${name} is ${want} (#1349)`, (t) => {
+      const home = tmp(t);
+      put(path.join(home, ".config", "opencode", ...rel), text);
+      if (installed) put(path.join(home, ".config", "opencode", ...OC_PKG), '{ "name": "context-mode" }');
+      const d3 = checkHostConfig(getAdapter("opencode"), { HOME: home, USERPROFILE: home }, home);
+      assert.equal(d3.status, want, d3.detail);
+    });
+  }
+
+  test("[D-R54-OC-PLUGINS-DIR-1] doctor-config/D3 opencode: a project .opencode/plugins file with the package in <project>/node_modules is PASS (#1349)", (t) => {
+    const home = tmp(t);
+    const wt = tmp(t);
+    put(path.join(wt, ".opencode", "plugins", "context-mode", "index.js"), 'export { default } from "context-mode/server";\n');
+    put(path.join(wt, ...OC_PKG), '{ "name": "context-mode" }');
+    const d3 = checkHostConfig(getAdapter("opencode"), { HOME: home, USERPROFILE: home }, wt);
+    assert.equal(d3.status, "PASS", d3.detail);
+  });
 
   test("[D-R44-OC-D3-1] doctor-config/D3 opencode: an mcp entry that runs another script is FAIL", (t) => {
     const home = tmp(t);
@@ -581,6 +664,52 @@ describe("ADR-0010 doctor D3 on Antigravity: one clear line, no Gemini CLI claim
   });
 });
 
+describe("ADR-0014 §1 ctx_doctor answers when the project does not resolve (#1410)", { concurrency: CONC }, () => {
+  // #1410 (calvinxxw, agy 1.5.14): agy stages the Gemini CLI manifest under ~/.gemini/config/plugins/context-mode and
+  // starts `node server.mjs --agent gemini` with cwd = that plugin dir. The server never takes its own dir as the project
+  // (D-C166-NATIVE-CWD-1), so every tool says "Project source spawn-cwd is missing. Fix: run ctx_doctor." ctx_doctor
+  // returned the same error, a loop. ADR-0014 §1: ctx_doctor always answers, even in a degraded start.
+  const REPO = path.resolve(import.meta.dirname, "..");
+  let home;
+  let bundleDir;
+  before(async () => {
+    home = realpathSync(mkdtempSync(path.join(tmpdir(), "cm-doctor-1410-")));
+    bundleDir = path.join(home, ".gemini", "config", "plugins", "context-mode");
+    await promisify(execFile)(process.execPath, [path.join(REPO, "build", "build.mjs"), "--out", bundleDir], { encoding: "utf8" });
+  });
+  after(() => rmSync(home, { recursive: true, force: true }));
+  async function call(agent, clientName, name) {
+    const client = spawnBundle(path.join(bundleDir, "server.mjs"), { HOME: home, USERPROFILE: home, PATH: process.env.PATH ?? "" }, ["--agent", agent], { cwd: bundleDir });
+    try {
+      await client.request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: clientName, version: "1.5.14" } });
+      client.notify("notifications/initialized", {});
+      const r = await client.request("tools/call", { name, arguments: {} });
+      return { isError: r.isError === true, text: r.content.map((c) => c.text).join("") };
+    } finally {
+      await client.close();
+    }
+  }
+
+  test("[D-1410-DOCTOR-NO-PROJECT-1] Antigravity (clientInfo antigravity-cli, spawn cwd = plugin dir): ctx_doctor returns its table with the unsupported-host line", async () => {
+    const r = await call("gemini", "antigravity-cli", "ctx_doctor");
+    assert.equal(r.isError, false, r.text);
+    assert.ok(r.text.includes("Antigravity is not a supported host today"), r.text);
+    assert.ok(r.text.includes("Project source spawn-cwd is missing"), r.text); // D7 names why the project did not resolve
+  });
+
+  test("[D-1410-DOCTOR-NO-PROJECT-1] codex started in its plugin dir with no _meta workspace: ctx_doctor still answers", async () => {
+    const r = await call("codex", "codex-mcp-client", "ctx_doctor");
+    assert.equal(r.isError, false, r.text);
+    assert.ok(r.text.includes("Project source arg:--agent+cwd is missing"), r.text);
+  });
+
+  test("[D-1410-DOCTOR-NO-PROJECT-1] the work tools keep the NO_PROJECT line and point to ctx_doctor", async () => {
+    const r = await call("gemini", "antigravity-cli", "ctx_stats");
+    assert.equal(r.isError, true, r.text);
+    assert.ok(r.text.includes("Project source spawn-cwd is missing. Fix: run ctx_doctor."), r.text);
+  });
+});
+
 describe("ADR-0010 doctor on every unsupported host: one clear line, no false FAIL (D-UNSUPPORTED-HOSTS-1)", { concurrency: CONC }, () => {
   // Owner: "Sadece Antigravity icin degil desteklemediklerimize desteklemiyoruz diye desin." One list, C.UNSUPPORTED_HOSTS.
   const KEY = "f".repeat(16);
@@ -590,10 +719,10 @@ describe("ADR-0010 doctor on every unsupported host: one clear line, no false FA
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     return dir;
   }
-  function rows(home, agent, { clientName, bundleDir, env = {} } = {}) {
+  function rows(home, agent, { clientName, bundleDir, env = {}, worktree = home } = {}) {
     const projectDir = path.join(home, ".context-mode", "projects", KEY);
     const ctx = {
-      project: { projectKey: KEY, projectDir, dbPath: path.join(projectDir, "context.db"), worktree: home, containmentRoot: home, agent, source: getAdapter(agent).projectSource },
+      project: { projectKey: KEY, projectDir, dbPath: path.join(projectDir, "context.db"), worktree, containmentRoot: worktree, agent, source: getAdapter(agent).projectSource },
       sessionId: "s1", turn: 1, signal: new AbortController().signal, protocolVersion: "2025-06-18",
       ...(clientName === undefined ? {} : { clientInfo: { name: clientName, version: "1.0.0" } }),
     };
@@ -612,11 +741,11 @@ describe("ADR-0010 doctor on every unsupported host: one clear line, no false FA
       assert.equal(r.fixCommand, undefined);
     }
   }
-  const AGENT_LIST = ["claude-code", "codex", "gemini", "qwen", "copilot-cli", "vscode", "kiro", "zcode", "pi", "opencode"].join(", ");
+  const AGENT_LIST = ["claude-code", "codex", "gemini", "qwen", "copilot-cli", "vscode", "kiro", "zcode", "pi", "opencode", "omp"].join(", ");
 
   test("[D-UNSUPPORTED-HOSTS-1] the list holds the removed 2.0 hosts, each with a source line", () => {
     const ids = C.UNSUPPORTED_HOSTS.map((h) => h.id).sort();
-    assert.deepEqual(ids, ["antigravity", "cursor", "jetbrains-copilot", "kilo", "kimi", "omp", "openclaw", "zed"]);
+    assert.deepEqual(ids, ["antigravity", "cursor", "jetbrains-copilot", "kilo", "kimi", "openclaw", "zed"]); // ADR-0026 T20: omp is supported (D-OMP-ROW-1)
     for (const h of C.UNSUPPORTED_HOSTS) assert.ok(h.source.includes(":"), h.id);
   });
 
@@ -639,6 +768,19 @@ describe("ADR-0010 doctor on every unsupported host: one clear line, no false FA
         assertLine(await rows(home, "gemini", { bundleDir: path.join(home, ...seg, "context-mode", "server") }), host);
       });
     }
+    // #1556 (Antigravity, win32-x64, 2.1.7): the plugin's MCP entry runs the global npm server.mjs (bundle outside the plugin
+    // dir) with --agent gemini, spawned in the plugin dir, so the project is ~/.gemini/config/plugins/context-mode. Neither the
+    // bundle nor a clientInfo name proved the host, and D3 said "wrong: MCP entry, hook entries" for Gemini CLI paths.
+    for (const seg of host.pluginPaths) {
+      for (const clientName of [undefined, "gemini-cli-mcp-client"]) {
+        test(`[#1556] ${host.id}: a project (spawn dir) in ${seg.join("/")} gets the line; bundle in the global npm dir, clientInfo ${clientName ?? "none"}`, async (t) => {
+          const home = tmp(t);
+          const worktree = path.join(home, ...seg, "context-mode");
+          mkdirSync(worktree, { recursive: true });
+          assertLine(await rows(home, "gemini", { clientName, worktree, bundleDir: path.join(home, "AppData", "Roaming", "npm", "node_modules", "context-mode") }), host);
+        });
+      }
+    }
     test(`[D-UNSUPPORTED-HOSTS-1] ${host.id}: setup name lookup finds it by id, client name and binary`, () => {
       for (const n of [host.id, ...host.clientNames, ...host.binaries]) assert.equal(unsupportedHostByName(n)?.id, host.id, n);
     });
@@ -649,11 +791,11 @@ describe("ADR-0010 doctor on every unsupported host: one clear line, no false FA
     const rs = await rows(home, "claude-code", { clientName: "claude-code", env: { CURSOR_TRACE_ID: "x", ZED_TERM: "true", KILO: "1" } });
     assert.equal(rs.find((x) => x.id === "D3").status, "FAIL");
     assert.equal(unsupportedHostOf({ clientName: "gemini-cli-mcp-client" }), undefined);
-    for (const id of ["claude-code", "codex", "gemini", "qwen", "copilot-cli", "vscode", "kiro", "zcode", "pi", "opencode"]) assert.equal(unsupportedHostByName(id), undefined, id);
+    for (const id of ["claude-code", "codex", "gemini", "qwen", "copilot-cli", "vscode", "kiro", "zcode", "pi", "opencode", "omp", "omp-coding-agent"]) assert.equal(unsupportedHostByName(id), undefined, id); // ADR-0026 T20
   });
 
-  test("[D-UNSUPPORTED-HOSTS-1] an in-process host (Pi, OpenCode) is the host: a foreign env var from the terminal never marks it unsupported", async (t) => {
-    for (const agent of ["pi", "opencode"]) {
+  test("[D-UNSUPPORTED-HOSTS-1] an in-process host (Pi, OpenCode, OMP) is the host: a foreign env var from the terminal never marks it unsupported", async (t) => {
+    for (const agent of ["pi", "opencode", "omp"]) { // ADR-0026 T20
       const home = tmp(t);
       const rs = await rows(home, agent, { env: { CURSOR_TRACE_ID: "x", ZED_TERM: "true" } });
       for (const id of ["D3", "D5"]) assert.equal(rs.find((x) => x.id === id).detail.includes("not a supported host"), false, `${agent} ${id}`);
@@ -691,6 +833,7 @@ describe("ADR-0010 doctor D3 fix: setup fixes a wrong or missing MCP entry (D-D3
       assert.equal(d3.status, "FAIL", row.id);
       // D-R38-PI-D3-1: Pi's fix is its own install command (owner rule: each agent's native install).
       if (row.id === "pi") assert.equal(d3.fixCommand, "pi install npm:context-mode", d3.detail);
+      else if (row.id === "omp") assert.equal(d3.fixCommand, "omp plugin install context-mode", d3.detail); // ADR-0026 T28
       else if (d3.detail.includes("MCP entry")) assert.equal(d3.fixCommand, `context-mode setup --agents ${row.id}`, row.id + ": " + d3.detail);
       else assert.ok(d3.fixCommand === "run ctx_upgrade" || d3.fixCommand.startsWith("context-mode setup"), row.id + ": " + d3.fixCommand);
     });
@@ -756,14 +899,40 @@ describe("ADR-0010 doctor D8, D9: database and index checks", { concurrency: CON
     const p = project(t);
     await freshDb(p);
     const raw = new DatabaseSync(p.dbPath);
-    raw.exec(`PRAGMA user_version = ${SCHEMA_VERSION - 1}`);
+    // D-1457-AFTER-REPLY-1: above v9 every step only builds an index (D8 PASS "index build pending"); v8 lacks the v9
+    // call_id column, so it is stale.
+    raw.exec("PRAGMA user_version = 8");
     raw.close();
     const r = await checkDb(p);
     assert.equal(r.row.status, "FAIL");
-    assert.equal(r.row.detail, `stale schema (v${SCHEMA_VERSION - 1}, expected v${SCHEMA_VERSION})`);
+    assert.equal(r.row.detail, `stale schema (v8, expected v${SCHEMA_VERSION})`);
     assert.equal(r.row.fixCommand, "run ctx_upgrade");
     assert.equal(r.schemaStale, true);
     assert.equal(r.integrityFailed, false);
+  });
+
+  // #1425 D-1425-D8-NEWER-1: a context.db written by a newer context-mode (user_version above SCHEMA_VERSION) means this
+  // copy is the older one, e.g. a second npm global install next to the Codex plugin. "run ctx_upgrade" updates only the
+  // plugin copy, so D8 names this copy (dir, version, sha) and never tells the user to downgrade or rewrite the db.
+  test("[D-1425-D8-NEWER-1] D8 on a db from a newer context-mode names this older copy and leaves the db as it is", async (t) => {
+    const p = project(t);
+    await freshDb(p);
+    const raw = new DatabaseSync(p.dbPath);
+    raw.exec(`PRAGMA user_version = ${SCHEMA_VERSION + 1}`);
+    raw.close();
+    const before = sha256(readFileSync(p.dbPath));
+    const self = { bundleDir: "/home/u/.nvm/versions/node/v24.22.2/lib/node_modules/context-mode", version: "2.2.4", sha: "9cb2aaa5e1f0c3d2b4a69788776655443322110f" };
+    const r = await checkDb(p, self);
+    assert.equal(r.row.status, "FAIL");
+    assert.ok(!r.row.detail.startsWith("stale schema"), r.row.detail);
+    assert.ok(r.row.detail.includes(`v${SCHEMA_VERSION + 1}`) && r.row.detail.includes(`v${SCHEMA_VERSION}`), r.row.detail);
+    assert.ok(r.row.detail.includes("newer context-mode"), r.row.detail);
+    assert.ok(r.row.detail.includes(self.bundleDir), r.row.detail);
+    assert.ok(r.row.detail.includes("2.2.4 (9cb2aaa)"), r.row.detail);
+    assert.notEqual(r.row.fixCommand, "run ctx_upgrade");
+    assert.ok(r.row.fixCommand.includes(self.bundleDir), r.row.fixCommand);
+    assert.equal(r.integrityFailed, false);
+    assert.equal(sha256(readFileSync(p.dbPath)), before, "D8 never writes a db from a newer version");
   });
 
   test("[M5] doctor-db/D8-integrity-check-FAIL-is-a-distinct-cause", async (t) => {
@@ -1062,11 +1231,14 @@ describe("ADR-0010 doctor D1, D2, D6, D7: version, node, mcp, mode, project", { 
     });
   });
 
+  // D-R55-D1-TIMEOUT-1: one limit covers the registry read and git (DOCTOR_GIT_TIMEOUT_MS). 300 ms let the local registry
+  // read itself time out on a loaded macOS runner (CI 43188103173: "npm registry timed out after 300 ms"). 3000 ms keeps the
+  // registry answer inside the limit; git sleeps 30 s, so only git can hit it.
   test("[M5] doctor-env/D1-git-timeout-names-the-limit", { skip: !posix }, async (t) => {
-    const row = await run(fakeGit(t, "sleep 5"), SHA_A, { timeoutMs: 300, registryUrl: await registry(t, 200, { latest: "1.0.168" }) });
+    const row = await run(fakeGit(t, "sleep 30"), SHA_A, { timeoutMs: 3000, registryUrl: await registry(t, 200, { latest: "1.0.168" }) });
     assert.deepEqual(row, {
       id: "D1", label: "version", status: "UNKNOWN",
-      detail: `${HEAD}latest unknown, npm registry answered no next version; git timed out after 300 ms`, fixCommand: GIT_FIX,
+      detail: `${HEAD}latest unknown, npm registry answered no next version; git timed out after 3000 ms`, fixCommand: GIT_FIX,
     });
   });
 
@@ -1157,11 +1329,11 @@ describe("ADR-0010 doctor D1, D2, D6, D7: version, node, mcp, mode, project", { 
 
   test("[M5] doctor-env/D2-old-node-FAIL-with-NODE_TOO_OLD-text", async () => {
     const row = await checkNode({ nodeVersion: "v24.14.9", bunVersion: undefined });
-    assert.deepEqual(row, { id: "D2", label: "node", status: "FAIL", detail: "Context Mode needs Node 24.15.0 or newer; you have v24.14.9", fixCommand: "nvm install 24, or install it from https://nodejs.org" });
+    assert.deepEqual(row, { id: "D2", label: "node", status: "FAIL", detail: `Context Mode needs Node 24.15.0 or newer; you have v24.14.9 (${process.execPath})`, fixCommand: "nvm install 24, or install it from https://nodejs.org; put it first on PATH, then restart the agent" });
     // #1328 (lisandroprada): the reporter's Node; D2 says the same line as setup, the hook and NODE_TOO_OLD.
     const reporter = await checkNode({ nodeVersion: "v23.9.0", bunVersion: undefined });
     assert.equal(reporter.status, "FAIL");
-    assert.equal(`${reporter.detail}. Fix: ${reporter.fixCommand}.`, formatError("NODE_TOO_OLD", { v: "v23.9.0" }));
+    assert.equal(`${reporter.detail}. Fix: ${reporter.fixCommand}.`, formatError("NODE_TOO_OLD", { v: "v23.9.0", file: process.execPath }));
     const major = await checkNode({ nodeVersion: "v22.20.0", bunVersion: undefined });
     assert.equal(major.status, "FAIL");
   });
@@ -1486,13 +1658,67 @@ describe("ADR-0010 doctor D5: hook round trip", { concurrency: CONC }, () => {
     const base = { ...input(dir), samples: undefined, now: undefined };
     delete base.bareMs;
     delete base.now;
-    const fast = await checkHookRoundTrip(base);
-    assert.equal(fast.status, "PASS", fast.detail);
+    // D-D5-DEFAULT-ROUNDS-1: the fast stub gets up to 3 full D5 checks (each up to 9 pairs, D-D5-MORE-PAIRS-1); the first
+    // PASS ends it. A loaded runner (this file runs its tests at once beside the other test files) slowed every pair of
+    // one check to 74 ms over bare (macOS, 11.8 s for this test). A cost that is really over the bound is over it in
+    // every check, so it still FAILs all 3; the slow stub below is checked once.
+    const fast = [];
+    while (fast.length < 3 && fast.at(-1)?.status !== "PASS") fast.push(await checkHookRoundTrip(base));
+    assert.equal(fast.at(-1).status, "PASS", fast.map((r) => r.detail).join(" | "));
     writeFileSync(path.join(dir, C.HOOK_ENTRY_FILE), `setTimeout(()=>{process.stdout.write(${JSON.stringify(native)});},${C.HOOK_P95_MS + 400});process.stdin.resume();process.stdin.on("end",()=>{});`);
     const slow = await checkHookRoundTrip(base);
     assert.equal(slow.status, "FAIL");
     assert.equal(slow.fixCommand, C.D5_FIX);
   });
+
+  // #1350 (emngny, OpenCode 2.2.7 on a corporate-managed Windows 11 laptop): D5 FAIL "88/98 ms over bare node, over 40 ms".
+  // The reporter's walls: bare `node -e ""` 594-749 ms, hook - bare per pair 84, 127, 78, 52, 68, 16, 66, 62, 87, 67 ms.
+  // The hook adds ~12% to a node start there (27% on the owner's Mac); the 40 ms bound was set where node starts in ~40 ms
+  // (TECH-SPEC GS6, D-D5-BARE-1). The bound scales with the measured start: max(HOOK_P95_MS, D5_BARE_SHARE x fastest bare).
+  const REPORTER_BARE = [612, 598, 640, 625, 655, 749, 594, 610, 633, 702];
+  const REPORTER_DELTA = [84, 127, 78, 52, 68, 16, 66, 62, 87, 67];
+  function pairClock(hooks) { const ticks = []; let at = 0; for (const w of hooks) { ticks.push(at, at + w); at += w + 1; } return clock(...ticks); }
+
+  test("[#1350] D5 on a slow, noisy node start (the reporter's walls) PASSes and names the slow start", async (t) => {
+    let b = 0;
+    const r = await checkHookRoundTrip(input(bundle(t, native), {
+      samples: undefined, now: pairClock(REPORTER_BARE.map((w, n) => w + REPORTER_DELTA[n])), bareMs: async () => REPORTER_BARE[b++],
+    }));
+    assert.equal(r.status, "PASS", r.detail);
+    // pairs 1-3: fastest hook 696 ms, fastest bare 598 ms: 98 ms (the reporter's own D5 number), inside max(40, 299) ms.
+    assert.equal(r.detail, C.D5_SLOW_START_DETAIL(98, 598, 299));
+    assert.equal(b, 3, "stops at the 3-pair minimum once inside the bound");
+  });
+
+  test("[#1350] D5: a slow hook on a fast machine still FAILs at the 40 ms bound", async (t) => {
+    const r = await checkHookRoundTrip(input(bundle(t, native), { samples: undefined, now: pairClock(Array(9).fill(130)), bareMs: async () => 30 }));
+    assert.equal(r.status, "FAIL");
+    assert.equal(r.detail, C.D5_SLOW_DETAIL(100));
+    assert.equal(r.fixCommand, C.D5_FIX);
+  });
+
+  test("[#1350] D5: a slow hook on a slow machine FAILs over half a node start", async (t) => {
+    const r = await checkHookRoundTrip(input(bundle(t, native), { samples: undefined, now: pairClock(Array(9).fill(1000)), bareMs: async () => 600 }));
+    assert.equal(r.status, "FAIL");
+    assert.equal(r.detail, C.D5_SLOW_DETAIL(400, 300));
+  });
+
+  // #1350: OpenCode and Pi (installMode in-process) run every hook inside the host process; a tool call never starts node.
+  // D5 checks the bundle's output shape with one spawn and times nothing: a spawn time there is not the user's path.
+  for (const id of ADAPTERS.filter((a) => a.installMode === "in-process").map((a) => a.id)) {
+    test(`[#1350] D5 ${id} (in-process): one hook run for the shape, no bare-node pairs, never a timing FAIL`, async (t) => {
+      let bareRuns = 0;
+      const r = await checkHookRoundTrip(input(bundle(t, "", { fixture: SHIPPED }), {
+        agent: id, samples: undefined, now: pairClock(Array(9).fill(5000)), bareMs: async () => { bareRuns++; return 10; },
+      }));
+      assert.equal(r.status, "PASS", r.detail);
+      assert.equal(r.detail, C.D5_IN_PROCESS_DETAIL);
+      assert.equal(bareRuns, 0);
+      const bad = await checkHookRoundTrip(input(bundle(t, "", { fixture: SHIPPED, exit: 1 }), { agent: id }));
+      assert.equal(bad.status, "FAIL");
+      assert.equal(bad.detail, C.D5_SHAPE_DETAIL);
+    });
+  }
 
   // D-D5-TEST-TIMEOUT-1: release run 41679948852 (macos-latest, node 26): 12 stub-hook tests each took 6-8 s and got
   // "not the agent's native shape", because the busy runner needed over HOOK_TIMEOUT_MS (5000) to start a stub hook.
@@ -1524,7 +1750,8 @@ describe("ADR-0010 doctor D5: hook round trip", { concurrency: CONC }, () => {
       assert.equal(decoded.event, SHIPPED[id].event, id);
       assert.equal(decoded.tool?.canonicalName, "Bash", id);
       const r = await checkHookRoundTrip(input(bundle(t, "", { fixture: SHIPPED }), { agent: id, codexConfigDir: path.join(tmpdir(), "cm-no-codex-home") }));
-      assert.deepEqual(r, { id: "D5", label: C.DOCTOR_LABEL.D5, status: "PASS", detail: C.DOCTOR_PASS_DETAIL }, id);
+      const detail = getAdapter(id).installMode === "in-process" ? C.D5_IN_PROCESS_DETAIL : C.DOCTOR_PASS_DETAIL; // #1350
+      assert.deepEqual(r, { id: "D5", label: C.DOCTOR_LABEL.D5, status: "PASS", detail }, id);
     });
   }
 
@@ -1614,6 +1841,26 @@ describe("ADR-0010 doctor D5: hook round trip", { concurrency: CONC }, () => {
     const r = await checkHookRoundTrip(nativeCodex(t, { toml: lines.slice(1).join("\n\n") }));
     assert.equal(r.status, "FAIL");
     assert.match(r.detail, /^codex lists 1 of 4 /);
+  });
+
+  // D-1483-CODEX-UPDATE-1 (#1483, codex-cli 0.177.1 live): Codex hashes every file of the plugin root
+  // (codex-rs/hooks/src/engine/plugin_fingerprint.rs) and checks it at each hook run (plugin_trust.rs). Each release changes
+  // the bundle, so after each plugin update Codex lists all 4 hooks "modified" until the user approves them again.
+  // trusted_content_hash pins the old bundle; the fake's FAKE_CONTENT is the new one. The detail names Codex's own step.
+  const BUNDLE_NOW = "sha256:" + "ab".repeat(32); // the fake's default plugin hash
+  const BUNDLE_BEFORE = "sha256:" + "0".repeat(64); // the plugin hash setup trusted, one release back
+  const CODEX_UPDATE_DETAIL = "codex lists 4 of 4 context-mode plugin hooks modified, so they do not run; Codex asks to approve plugin hooks again after each plugin update: type /hooks in Codex or restart Codex and pick \"Trust all and continue\", or run: context-mode setup";
+
+  test("[D-1483-CODEX-UPDATE-1] D5 native codex plugin, hooks trusted for the bundle on disk (0.166 hash): PASS", SKIP_SH, async (t) => {
+    const r = await checkHookRoundTrip(nativeCodex(t, { composite: true, toml: trustedToml(BUNDLE_NOW) }));
+    assert.deepEqual(r, { id: "D5", label: C.DOCTOR_LABEL.D5, status: "PASS", detail: C.DOCTOR_PASS_DETAIL });
+  });
+
+  test("[D-1483-CODEX-UPDATE-1] D5 native codex plugin after a plugin update (Codex lists modified): FAIL that says Codex asks again after each update and names /hooks", SKIP_SH, async (t) => {
+    const r = await checkHookRoundTrip(nativeCodex(t, { composite: true, toml: trustedToml(BUNDLE_BEFORE) }));
+    assert.equal(r.status, "FAIL", JSON.stringify(r));
+    assert.equal(r.detail, CODEX_UPDATE_DETAIL);
+    assert.equal(r.fixCommand, "context-mode setup --agents codex");
   });
 
   test("[D-NI-CODEX-TRUST-3] D5 with no answer from Codex (not on PATH) does not claim untrusted: the round trip decides", async (t) => {
@@ -1877,6 +2124,80 @@ describe("ADR-0010 D8 heal: lossless heal and rename-aside", { concurrency: CONC
     assert.equal(existsSync(p.dbPath + C.HEAL_TMP_SUFFIX), false);
     assert.deepEqual(integrity(p.dbPath), [C.INTEGRITY_OK]);
   });
+
+  // #1585: the lossless heal used to copy the store (VACUUM INTO) and rename the copy over context.db. A row that a
+  // hook, an in-process host or a second writer committed after the copy, or through a connection it held, went into
+  // the removed file. The heal now runs in place, under SQLite's own write lock, so every such row lands in the store.
+  test("[#1585] D-1585-HEAL-IN-PLACE-1: the lossless heal keeps context.db in place; rows a held connection commits before and after it are in the healed store", async (t) => {
+    const { configDir, p } = await seed(t);
+    writeOwnerPid(configDir, p.projectKey, "srv-me");
+    breakIndex(p.dbPath);
+    const ino = statSync(p.dbPath).ino;
+    const other = new DatabaseSync(p.dbPath, { timeout: C.DB_TIMEOUT_MS }); // a hook process, an in-process host
+    t.after(() => { if (other.isOpen) other.close(); });
+    other.prepare("INSERT INTO heal_rows VALUES (?, ?)").run(9000, "held-before");
+    const row = await healD8({ project: p, configDir, serverId: "srv-me", row: FAILED_ROW });
+    assert.equal(row.status, "PASS", row.detail);
+    other.prepare("INSERT INTO heal_rows VALUES (?, ?)").run(9001, "held-after");
+    other.close();
+    assert.equal(statSync(p.dbPath).ino, ino, "the store file is the same file");
+    assert.equal(count(p.dbPath), ROWS + 2);
+    assert.deepEqual(integrity(p.dbPath), [C.INTEGRITY_OK]);
+  });
+
+  // #1579, #1588: a connection kept for the process (the MCP server's journal writer thread, the in-process hosts'
+  // ownJournal) wrote every later row into the file the D8 recreate set aside. Both now open again when the file at
+  // the path is a new one, as hookDb does (#1516 D-1516-INPROC-HOOKDB-1).
+  const callCtx = (p) => ({ project: p, sessionId: "s-heal", turn: 1, signal: new AbortController().signal, protocolVersion: "" });
+  const said = (text) => ({ text, isError: false, sandboxBytes: 0 });
+  function bodies(dbPath) {
+    const d = new DatabaseSync(dbPath, { readOnly: true });
+    try { return d.prepare("SELECT body FROM events WHERE tool = 'ctx_execute' ORDER BY seq").all().map((r) => r.body); } finally { d.close(); }
+  }
+
+  test("[#1579] D-1579-WRITER-INODE-1: after the D8 recreate the server's journal writer thread writes the next row into the new context.db", { skip: process.platform === "win32" && "Windows renames no open file: a held handle never sees its store replaced" }, async (t) => {
+    const { configDir, p } = await seed(t);
+    // The writer thread lives for the process, as in the server: a child process runs it and exits.
+    const src = (f) => JSON.stringify(new URL("../src/" + f, import.meta.url).href);
+    const script = `
+      import { journalWriter } from ${src("core/journal/writer.ts")};
+      import { ownCallRow } from ${src("core/journal/append.ts")};
+      import { healD8 } from ${src("core/ops/db-heal.ts")};
+      import { rmSync, readdirSync } from "node:fs";
+      const p = ${JSON.stringify(p)};
+      const ctx = { project: p, sessionId: "s-heal", turn: 1, signal: new AbortController().signal, protocolVersion: "" };
+      const said = (text) => ownCallRow(p, ctx, "ctx_execute", { text, isError: false, sandboxBytes: 0 });
+      const w = journalWriter();
+      const out = { before: await w.append(p.dbPath, said("before heal")) };
+      out.detail = (await healD8({ project: p, configDir: ${JSON.stringify(configDir)}, serverId: "srv-me", row: ${JSON.stringify(FAILED_ROW)} })).detail;
+      out.after = await w.append(p.dbPath, said("after heal"));
+      const { DatabaseSync } = await import("node:sqlite");
+      const d = new DatabaseSync(p.dbPath, { readOnly: true });
+      out.bodies = d.prepare("SELECT body FROM events WHERE tool = 'ctx_execute' ORDER BY seq").all().map((r) => r.body);
+      d.close();
+      for (const n of readdirSync(p.projectDir)) rmSync(p.projectDir + "/" + n, { recursive: true, force: true });
+      out.gone = await w.append(p.dbPath, said("gone")).then(() => "row", (e) => e.code ?? e.message);
+      console.log(JSON.stringify(out));
+      process.exit(0);
+    `;
+    const out = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 60_000 }));
+    assert.ok(out.detail.startsWith("healed by recreate"), out.detail);
+    assert.deepEqual(out.bodies, ["after heal"]);
+    assert.equal(out.gone, "DB_GONE", "a store that is gone is never created by the writer");
+    assert.equal(existsSync(p.dbPath), false);
+  });
+
+  test("[#1588] D-1588-OWNJOURNAL-INODE-1: after the D8 recreate the in-process journal writes the next row into the new context.db", { skip: process.platform === "win32" && "Windows renames no open file: a held handle never sees its store replaced" }, async (t) => {
+    const { configDir, p } = await seed(t);
+    const pi = { ...p, agent: "pi" };
+    const j = ownJournal();
+    t.after(() => j.close());
+    await j(pi, callCtx(pi), "ctx_execute", said("before heal"));
+    const row = await healD8({ project: p, configDir, serverId: "srv-me", row: FAILED_ROW });
+    assert.ok(row.detail.startsWith("healed by recreate"), row.detail);
+    await j(pi, callCtx(pi), "ctx_execute", said("after heal"));
+    assert.deepEqual(bodies(p.dbPath), ["after heal"]);
+  });
 });
 
 describe("ADR-0010 doctor report text", { concurrency: CONC }, () => {
@@ -2070,6 +2391,78 @@ describe("ADR-0010 ctx_doctor tool: all checks and order", { concurrency: CONC }
     writeFileSync(file, typeof value === "string" ? value : JSON.stringify(value), "utf8");
   };
 
+  // #1448: Pi runs the extension in Bun; Bun reports its node-compat string (v24.3.0) as process.version. ctx_execute and the
+  // MCP server run on the PATH node (D-R44-OC-HOSTNODE-1), so D2 checks that node and names Bun as the host. No false FAIL.
+  test("[#1448] doctor D2 under Pi on Bun checks the PATH node, not Bun's node-compat version", async (t) => {
+    const home = tmp(t);
+    const pre = path.join(home, "fake-bun.cjs");
+    writeFileSync(pre, "Object.defineProperty(process, 'version', { value: 'v24.3.0' }); Object.defineProperty(process.versions, 'bun', { value: '1.3.14', enumerable: true });");
+    const repo = path.join(import.meta.dirname, "..");
+    const script = path.join(home, "d2.mjs");
+    writeFileSync(script, [
+      `import { runDoctorChecks } from ${JSON.stringify(pathToFileURL(path.join(repo, "src/core/tools/doctor.ts")).href)};`,
+      `import { getAdapter } from ${JSON.stringify(pathToFileURL(path.join(repo, "src/adapters/table.ts")).href)};`,
+      "const ctx = JSON.parse(process.argv[2]); ctx.signal = new AbortController().signal;",
+      "const host = { env: { HOME: ctx.project.worktree, USERPROFILE: ctx.project.worktree, PATH: process.env.PATH }, bundleDir: ctx.project.worktree + '/no-bundle', piCwd: ctx.project.worktree };",
+      "const rows = await runDoctorChecks(ctx, getAdapter('pi'), host);",
+      "process.stdout.write(JSON.stringify(rows.find((r) => r.id === 'D2')));",
+    ].join("\n"));
+    const r = spawnSync(process.execPath, ["--require", pre, script, JSON.stringify({ ...ctxFor(home, "pi"), signal: undefined })], { encoding: "utf8", env: { ...process.env, HOME: home, USERPROFILE: home }, timeout: 60000 });
+    assert.equal(r.status, 0, r.stderr.slice(0, 400));
+    const d2 = JSON.parse(r.stdout);
+    assert.equal(d2.status, "PASS", `D2 must not FAIL on Bun's node-compat v24.3.0 when the PATH node is ${process.version}: ${d2.detail}`);
+    assert.ok(d2.detail.includes("Bun 1.3.14"), d2.detail);
+    assert.ok(d2.detail.includes(process.version), `D2 names the PATH node that runs ctx_execute and the server: ${d2.detail}`);
+  });
+
+  // #1530 (Claude Code cloud session, 2.2.20, linux-x64): the image puts Node 22 at /opt/node22/bin first on PATH; D2 said
+  // "you have v22.23.5" and "Fix: nvm install 24, or install it from https://nodejs.org". The reporter ran nvm install 24 and
+  // the server stayed on Node 22: it runs on the node first on PATH, and only a restart starts it again. ADR-0010 D2: D2
+  // reports which runtime is actually executing. So the FAIL names the node file that runs, and the fix names the steps
+  // that take effect: Node 24 first on PATH, then a restart. D-NODE-OLD-1: the hook, cli and setup say the same one text.
+  test("[#1530] doctor D2 on Node v22.23.5 names the node file that runs, and the fix puts Node 24 first on PATH and restarts the agent", async (t) => {
+    const home = tmp(t);
+    const pre = path.join(home, "node22.cjs");
+    writeFileSync(pre, "Object.defineProperty(process, 'version', { value: 'v22.23.5' });");
+    const repo = path.join(import.meta.dirname, "..");
+    const script = path.join(home, "d2.mjs");
+    writeFileSync(script, [
+      `import { runDoctorChecks } from ${JSON.stringify(pathToFileURL(path.join(repo, "src/core/tools/doctor.ts")).href)};`,
+      `import { getAdapter } from ${JSON.stringify(pathToFileURL(path.join(repo, "src/adapters/table.ts")).href)};`,
+      "const ctx = JSON.parse(process.argv[2]); ctx.signal = new AbortController().signal;",
+      "const host = { env: { HOME: ctx.project.worktree, USERPROFILE: ctx.project.worktree, PATH: process.env.PATH }, bundleDir: ctx.project.worktree + '/no-bundle', piCwd: undefined };",
+      "const rows = await runDoctorChecks(ctx, getAdapter('claude-code'), host);",
+      "process.stdout.write(JSON.stringify(rows.find((r) => r.id === 'D2')));",
+    ].join("\n"));
+    const r = spawnSync(process.execPath, ["--require", pre, script, JSON.stringify({ ...ctxFor(home, "claude-code"), signal: undefined })], { encoding: "utf8", env: { ...process.env, HOME: home, USERPROFILE: home }, timeout: 60000 });
+    assert.equal(r.status, 0, r.stderr.slice(0, 400));
+    const d2 = JSON.parse(r.stdout);
+    assert.equal(d2.status, "FAIL", JSON.stringify(d2));
+    assert.ok(d2.detail.includes("Context Mode needs Node 24.15.0 or newer; you have v22.23.5"), d2.detail);
+    assert.ok(d2.detail.includes(process.execPath), `D2 names the node file that runs (${process.execPath}): ${d2.detail}`);
+    assert.ok(d2.fixCommand.includes("first on PATH"), `the fix puts Node 24 first on PATH: ${d2.fixCommand}`);
+    assert.ok(d2.fixCommand.includes("restart"), `the fix restarts the agent, so the server starts on Node 24: ${d2.fixCommand}`);
+    // D-NODE-OLD-1: one text for D2, the hook, cli and setup.
+    assert.equal(`${d2.detail}. Fix: ${d2.fixCommand}.`, formatError("NODE_TOO_OLD", { v: "v22.23.5", file: process.execPath }));
+  });
+
+  // #1470: the hook skips a Claude Code settings file that does not parse and says "run ctx_doctor"; doctor names that
+  // file in a WARN or FAIL row. A file that parses is named in no row.
+  test("#1470: doctor names the Claude Code settings file whose permission rules it could not read", async (t) => {
+    const home = tmp(t);
+    const bad = path.join(home, ".claude", "settings.local.json");
+    put(path.join(home, ".claude", "settings.json"), { permissions: { deny: ["Bash(rm:*)"] } });
+    put(bad, '{ "permissions": { "allow": ["Bash(ls)"], }, }');
+    const { rows } = await doctor(home);
+    const text = (r) => r.detail + " " + (r.fixCommand ?? "");
+    const named = rows.filter((r) => text(r).includes(bad));
+    assert.equal(named.length, 1, rows.map((r) => r.id + " " + r.status + " " + text(r)).join("\n"));
+    assert.ok(named[0].status === "WARN" || named[0].status === "FAIL", named[0].id + " " + named[0].status);
+    put(bad, { permissions: { allow: ["Bash(ls)"] } });
+    const { rows: ok } = await doctor(home);
+    assert.equal(ok.filter((r) => text(r).includes(bad)).length, 0);
+  });
+
   test("[M5] doctor/returns-ten-row-ids-D1-D10 in DOCTOR_CHECK_ORDER", async (t) => {
     const { rows } = await doctor(tmp(t));
     assert.deepEqual(rows.map((r) => r.id), ORDER);
@@ -2080,7 +2473,9 @@ describe("ADR-0010 ctx_doctor tool: all checks and order", { concurrency: CONC }
     const { ctx } = await doctor(home);
     mkdirSync(ctx.project.projectDir, { recursive: true });
     const db = new DatabaseSync(ctx.project.dbPath);
-    db.exec("PRAGMA user_version = 999;"); // stale schema
+    // stale schema: an older db; a higher one is D-1425-D8-NEWER-1. Above v9 every step only builds an index, which D8
+    // passes as "index build pending" (D-1457-AFTER-REPLY-1); v8 lacks the v9 call_id column, so it is stale.
+    db.exec("PRAGMA user_version = 8;");
     db.close();
     const stale = (await doctor(home)).rows.find((r) => r.id === "D8");
     assert.equal(stale.status, "FAIL");
@@ -2158,6 +2553,23 @@ describe("ADR-0010 ctx_doctor tool: all checks and order", { concurrency: CONC }
     const d5b = (await doctor(home)).rows.find((r) => r.id === "D5b");
     assert.equal(d5b.status, "FAIL");
   });
+
+  // #1494 (real opencode-ai 1.19.6): the native entry plus the package dir setup wrote loaded the plugin twice (2 prompt
+  // rows, 2 cmd rows per tool call) while D5b said PASS. A native entry ("context-mode", "context-mode@<tag>") and our
+  // package dir in one list is the double fire; one entry alone is not.
+  for (const [name, list, want] of [
+    ["bare native entry plus our package dir (setup after opencode plugin context-mode --global)", (own) => ["context-mode", own], "FAIL"],
+    ["context-mode@next plus our package dir (D-HF-OPENCODE-GATE-1)", (own) => ["context-mode@next", own], "FAIL"],
+    ["the bare native entry alone", () => ["context-mode"], "PASS"],
+    ["our package dir alone", (own) => [own], "PASS"],
+  ]) {
+    test(`[#1494] doctor/D5b opencode: ${name} is ${want}`, async (t) => {
+      const home = tmp(t);
+      put(path.join(home, ".config", "opencode", "opencode.json"), { $schema: "https://opencode.ai/config.json", plugin: list(path.join(home, "no-bundle")) });
+      const d5b = (await doctor(home, "opencode")).rows.find((r) => r.id === "D5b");
+      assert.equal(d5b.status, want, JSON.stringify(d5b));
+    });
+  }
 
   test("[M5] doctor/codex-effective-hooks-state-no-features-hooks-key-means-true (#1153 #1152)", async (t) => {
     const home = tmp(t);
@@ -2252,6 +2664,14 @@ describe("ADR-0010 ctx_doctor tool: all checks and order", { concurrency: CONC }
     assert.deepEqual(d5, { id: "D5", label: C.DOCTOR_LABEL.D5, status: "PASS", detail: C.DOCTOR_PASS_DETAIL });
   });
 
+  test("[D-1483-CODEX-UPDATE-1] ctx_doctor D5 in <test-home>/.codex after a plugin update: FAIL with Codex's own approval step, D3 stays PASS", RUN_SKIP, async (t) => {
+    const rows = await codexRunHome(t, { toml: trustedToml("sha256:" + "0".repeat(64)), env: { FAKE_COMPOSITE: "1" } }).run();
+    const d5 = rowOf(rows, "D5");
+    assert.equal(d5.status, "FAIL", JSON.stringify(d5));
+    assert.equal(d5.detail, "codex lists 4 of 4 context-mode plugin hooks modified, so they do not run; Codex asks to approve plugin hooks again after each plugin update: type /hooks in Codex or restart Codex and pick \"Trust all and continue\", or run: context-mode setup");
+    assert.equal(rowOf(rows, "D3").status, "PASS", JSON.stringify(rowOf(rows, "D3")));
+  });
+
   test("[D-CODEX-HOME-RUN-1] D3 reads the Codex home the running plugin sits in, not <home>/.codex of another home", RUN_SKIP, async (t) => {
     const s = codexRunHome(t, { env: { USERPROFILE: undefined, HOME: tmp(t) } });
     const d3 = rowOf(await s.run(), "D3");
@@ -2315,6 +2735,56 @@ describe("ADR-0010 ctx_doctor tool: all checks and order", { concurrency: CONC }
     assert.match(reply.text, /^Run in a terminal: context-mode (doctor|setup) --agents codex$/m);
     if (reply.text.includes("| FAIL |")) assert.match(reply.text, /context-mode setup --agents codex/);
     assert.ok(Buffer.byteLength(reply.text, "utf8") <= 4096, "report stays within REPORT_CAP");
+  });
+
+  // D-REPLACE-TRIGGER-CONST-1 (amends D-R48-TRIGGER-1): owner rule "ana kural hicbir zaman flag env kullanmiyoruz".
+  // The trigger is the constant 4096, so a CTX_REPLACE_TRIGGER_BYTES the user still sets does nothing. Doctor tells the
+  // truth: one INFO line under the table (not a WARN or FAIL row) naming where the value sits; doctor never writes it.
+  test("[D-REPLACE-TRIGGER-CONST-1] CTX_REPLACE_TRIGGER_BYTES in the env or a Claude Code settings env block: one INFO line; unset: none", async (t) => {
+    const { doctorReply } = await import("../src/core/tools/doctor.ts");
+    const NAME = "CTX_REPLACE_TRIGGER_BYTES";
+    const linesOf = (text) => text.split("\n").filter((l) => l.includes(NAME));
+    const writeEnv = (file, value) => {
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify({ env: { [NAME]: value } }), "utf8");
+    };
+    async function run(home, worktree, extra = {}) {
+      const base = ctxFor(home);
+      const ctx = { ...base, project: { ...base.project, worktree, containmentRoot: worktree } };
+      const env = { HOME: home, USERPROFILE: home, PATH: process.env.PATH ?? "", CLAUDE_PROJECT_DIR: worktree, ...extra };
+      return doctorReply(ctx, { env, bundleDir: path.join(home, "no-bundle"), piCwd: undefined });
+    }
+    const infoLine = (text, where) => {
+      const lines = linesOf(text);
+      assert.equal(lines.length, 1, `${where}: one line names ${NAME}\n${text}`);
+      const [line] = lines;
+      assert.equal(line.startsWith("|"), false, `${where}: an info line, not a table row: ${line}`);
+      assert.equal(line.includes("WARN") || line.includes("FAIL"), false, `${where}: INFO, never WARN or FAIL: ${line}`);
+      assert.ok(line.includes("4096"), `${where}: names the 4096 B trigger: ${line}`);
+      assert.ok(line.includes("ctx_search"), `${where}: says how to read stored output back: ${line}`);
+      return line;
+    };
+
+    const clean = tmp(t);
+    assert.deepEqual(linesOf((await run(clean, clean)).text), [], "unset: no line names the env");
+
+    const procEnv = tmp(t);
+    infoLine((await run(procEnv, procEnv, { [NAME]: "8192" })).text, "process env");
+
+    const user = tmp(t);
+    const userFile = path.join(user, ".claude", "settings.json");
+    writeEnv(userFile, "32768");
+    const userBody = readFileSync(userFile, "utf8");
+    const project = path.join(user, "proj");
+    mkdirSync(project);
+    assert.ok(infoLine((await run(user, project)).text, "user settings").includes(userFile), "names the user settings file");
+    assert.equal(readFileSync(userFile, "utf8"), userBody, "doctor never writes the settings file");
+
+    const proj = tmp(t);
+    const projDir = path.join(proj, "proj");
+    const projFile = path.join(projDir, ".claude", "settings.json");
+    writeEnv(projFile, "1e9");
+    assert.ok(infoLine((await run(proj, projDir)).text, "project settings").includes(projFile), "names the project settings file");
   });
 });
 
@@ -2432,7 +2902,6 @@ describe("ADR-0010 ctx_upgrade tool", { concurrency: CONC }, () => {
   // own update command; an old release-branch entry becomes the npm spec the agent's updater follows.
   for (const [agent, cmd] of [
     ["claude-code", "claude plugin marketplace update context-mode-plus && claude plugin update context-mode@context-mode-plus"],
-    ["codex", "codex plugin marketplace upgrade context-mode"],
     ["gemini", "gemini extensions update context-mode"],
     ["qwen", "qwen extensions update context-mode"],
     ["pi", "pi update --extensions"],
@@ -2440,7 +2909,6 @@ describe("ADR-0010 ctx_upgrade tool", { concurrency: CONC }, () => {
     ["copilot-cli", "npm i -g context-mode && context-mode setup --agents copilot-cli"],
     ["vscode", "npm i -g context-mode && context-mode setup --agents vscode"],
     ["kiro", "npm i -g context-mode && context-mode setup --agents kiro"],
-    ["zcode", "npm i -g context-mode && context-mode setup --agents zcode"],
   ]) {
     test(`[M5] upgrade/native-update-command ${agent} (#1309)`, async (t) => {
       const home = tmp(t);
@@ -2450,6 +2918,37 @@ describe("ADR-0010 ctx_upgrade tool", { concurrency: CONC }, () => {
       assert.ok(!existsSync(path.join(home, ".context-mode", "plugins")), "no clone dir");
     });
   }
+
+  // #1598 D-1598-ZCODE-UPDATE-1, #1599 D-1599-CODEX-UPDATE-TRUST-1: the update command names the copy the host loads.
+  // ZCode and Codex keep a marketplace plugin in <home>/plugins/cache/<marketplace>/<plugin>/<version> (ZCode
+  // ~/.zcode/cli/plugins, apps/zcode-cli/docs/usage/10-plugins.md; Codex D-CODEX-HOME-RUN-1). A bundle there is the plugin:
+  // ZCode updates it with `zcode plugins update`; Codex re-asks hook trust after each plugin update (D-1483-CODEX-UPDATE-1),
+  // so its command ends with the setup run that writes the trust tables. A bundle elsewhere is the npm route.
+  test("[#1598] [#1599] hostUpdateCommand: a ZCode or Codex plugin bundle gets the host's plugin update, codex with its trust step; an npm bundle gets npm and setup", async (t) => {
+    const { hostUpdateCommand } = await import("../src/core/project/config-dir.ts");
+    const home = tmp(t);
+    const zcodePlugin = path.join(home, ".zcode", "cli", "plugins", "cache", "context-mode", "context-mode", "2.2.22");
+    const codexPlugin = path.join(home, ".codex", "plugins", "cache", "context-mode", "context-mode", "2.2.22");
+    const npm = path.join(home, ".npm-global", "lib", "node_modules", "context-mode");
+    assert.equal(hostUpdateCommand("zcode", {}, "linux", undefined, zcodePlugin), "zcode plugins update context-mode@context-mode");
+    assert.equal(hostUpdateCommand("zcode", {}, "linux", undefined, npm), "npm i -g context-mode && context-mode setup --agents zcode");
+    assert.equal(hostUpdateCommand("codex", {}, "linux", undefined, codexPlugin), "codex plugin marketplace upgrade context-mode && context-mode setup --agents codex");
+    assert.equal(hostUpdateCommand("codex", {}, "linux", undefined, npm), "npm i -g context-mode && context-mode setup --agents codex");
+    assert.equal(hostUpdateCommand("zcode", {}), "zcode plugins update context-mode@context-mode", "no bundle dir: the documented plugin route");
+    assert.equal(hostUpdateCommand("gemini", {}, "linux", undefined, npm), "gemini extensions update context-mode", "other agents unchanged");
+  });
+
+  test("[#1598] [#1599] ctx_upgrade and doctor D1 name the update for the bundle that runs (here the repo, the npm route)", async (t) => {
+    const { d1UpdateCommand } = await import("../src/core/tools/doctor.ts");
+    for (const agent of ["zcode", "codex"]) {
+      const home = tmp(t);
+      const cmd = `npm i -g context-mode && context-mode setup --agents ${agent}`;
+      const reply = await runUpgrade({}, deps(home, agent, { env: { HOME: home, USERPROFILE: home, PATH: "" } }));
+      assert.ok(reply.text.includes("| host update |  | " + cmd + " |"), reply.text);
+      const plugin = path.join(home, `.${agent}`, "plugins", "cache", "context-mode", "context-mode", "2.2.22");
+      assert.ok(d1UpdateCommand(agent, {}, undefined, undefined, plugin).startsWith(agent === "zcode" ? "zcode plugins update" : "codex plugin marketplace upgrade"));
+    }
+  });
 
   // #1338: ctx_upgrade names the update command for the profile in use; a CLAUDE_CONFIG_DIR profile goes in front of each claude command.
   test("[M5] upgrade/claude-code names the CLAUDE_CONFIG_DIR profile in its update command (#1338)", async (t) => {
@@ -2468,7 +2967,34 @@ describe("ADR-0010 ctx_upgrade tool", { concurrency: CONC }, () => {
     assert.equal(hostUpdateCommand("claude-code", {}, "darwin"), C.UPGRADE_HOST_COMMAND["claude-code"]);
     assert.equal(hostUpdateCommand("opencode", { CLAUDE_CONFIG_DIR: "/p/cfg" }, "darwin"), C.UPGRADE_HOST_COMMAND.opencode);
     const doctorSrc = readFileSync(new URL("../src/core/tools/doctor.ts", import.meta.url), "utf8");
-    assert.ok(doctorSrc.includes("hostUpdateCommand(agent, env)"), "D1 still reaches hostUpdateCommand through d1UpdateCommand");
+    assert.ok(doctorSrc.includes("hostUpdateCommand(agent, env, process.platform, hostMajor, bundleDir)"), "D1 still reaches hostUpdateCommand through d1UpdateCommand");
+    // #1482: the OpenCode 1.19 loader (hostMajor 1) gets the 1.19 update line; 2.x and no loader keep `opencode plugin update`.
+    assert.equal(hostUpdateCommand("opencode", {}, "darwin", 1), "opencode plugin context-mode --global --force");
+    assert.equal(hostUpdateCommand("opencode", {}, "darwin", 2), C.UPGRADE_HOST_COMMAND.opencode);
+  });
+
+  // #1549: OpenCode 1.19 has no `plugin add` (opencode-ai 1.19.6 prints its usage, 890 B, and exits 1). The ctx_doctor
+  // report's repro script and install route, and AGENT_ISSUE.md section 2, gave only that line; on the 1.19 loader
+  // (hostMajor 1) the report names the 1.19 install line, as D1 names the 1.19 update line (#1482).
+  test("[M5] doctor-issue: on the OpenCode 1.19 loader the report's repro script and install route name the 1.19 install line (#1549)", async (t) => {
+    const home = tmp(t);
+    const projectDir = path.join(home, ".context-mode", "projects", "0123456789abcdef");
+    const body = (hostMajor) => buildIssueBody({
+      ctx: {
+        project: { projectKey: "0123456789abcdef", projectDir, dbPath: path.join(projectDir, "context.db"), worktree: home, containmentRoot: home, agent: "opencode", source: getAdapter("opencode").projectSource },
+        sessionId: "s1", turn: 1, signal: new AbortController().signal, protocolVersion: "2025-06-18", hostMajor,
+      },
+      adapter: getAdapter("opencode"), env: { HOME: home, USERPROFILE: home, PATH: "" }, bundleDir: home,
+      rows: [{ id: "D3", label: "host config", status: "FAIL", detail: "no entry" }], envLine: "Environment: test", table: "| D3 | FAIL |",
+    });
+    const v1 = await body(1);
+    assert.ok(v1.includes("\nopencode plugin context-mode --global\n"), "the 1.19 repro script installs with the 1.19 line:\n" + v1);
+    assert.ok(v1.includes("Install route: opencode plugin context-mode --global\n"), v1);
+    assert.ok(!v1.includes("opencode plugin add"), "the 1.19 report names the 2.x install line:\n" + v1);
+    const v2 = await body(2);
+    assert.ok(v2.includes("\nopencode plugin add context-mode\n") && v2.includes("Install route: opencode plugin add context-mode\n"), v2);
+    const brief = readFileSync(path.join(import.meta.dirname, "..", ".github", "AGENT_ISSUE.md"), "utf8");
+    assert.ok(brief.includes("- OpenCode: `opencode plugin add context-mode` (OpenCode 1.19: `opencode plugin context-mode --global`)"), "AGENT_ISSUE.md section 2 names both OpenCode install lines");
   });
 
   test("[M5] upgrade/opencode-release-git-entry-becomes-npm-latest, siblings kept (#1309)", async (t) => {
@@ -2553,10 +3079,10 @@ describe("ADR-0010 doctor: hook-runs check per agent (GP11)", { concurrency: CON
     return { home, env, reg: buildRegistry({ home, pkgDir, env }) };
   }
 
-  test("H5: doctor hook-runs PASSES on all 10 hosts with the real hook: the large shell read gets the saving effect", (t) => {
+  test("H5: doctor hook-runs PASSES on all 11 hosts with the real hook: the large shell read gets the saving effect", (t) => {
     const s = sandbox(t, REAL_HOOK);
     assert.equal(s.reg.length, ADAPTERS.length);
-    assert.equal(s.reg.length, 10);
+    assert.equal(s.reg.length, 11); // ADR-0026: omp is the 11th row
     for (const row of s.reg) {
       const c = hookRunsCheck(row, s.env);
       assert.equal(c.name, "hook-runs", row.id);
@@ -2594,7 +3120,7 @@ describe("ADR-0010 doctor: setup then doctor round trip (GP11)", () => {
 
   const REPO = path.resolve(import.meta.dirname, "..");
   const SKILLS = ["ctx-doctor", "ctx-stats", "ctx-upgrade"];
-  const HOSTS = ["claude-code", "codex", "copilot-cli", "gemini", "kiro", "opencode", "pi", "qwen", "vscode", "zcode"];
+  const HOSTS = ["claude-code", "codex", "copilot-cli", "gemini", "kiro", "omp", "opencode", "pi", "qwen", "vscode", "zcode"]; // ADR-0026: omp is the 11th
   const FILE_HOSTS = ["codex", "copilot-cli", "kiro", "opencode", "vscode", "zcode"]; // setup runs for these
   const ENTRY_HOSTS = ["codex", "kiro", "opencode", "vscode", "zcode"]; // setup writes the MCP/plugin entry into a host config file (copilot-cli: the entry ships in the plugin manifest)
 
@@ -2657,9 +3183,14 @@ createInterface({ input: process.stdin }).on("line", (l) => {
     assert.equal(res.exitCode, 0, JSON.stringify(res.agents));
     const d3 = await asServer(s.pkgDir, () => checkHostConfig(getAdapter("codex"), env, s.home));
     assert.deepEqual([d3.status, d3.detail], ["PASS", "ok"]);
-    // v1 left a section in the Codex dir that CODEX_HOME names: D4 must look there, not only in ~/.codex.
+    // v1 left its data dir in the Codex dir that CODEX_HOME names: D4 must look there, not only in ~/.codex.
+    // #1359 D-1359-CODEX-TOOLS-1: a tools.<tool> table under this v2 entry is user config, so it is no leftover here.
     writeFileSync(path.join(env.CODEX_HOME, "config.toml"), readFileSync(path.join(env.CODEX_HOME, "config.toml"), "utf8") + '\n[mcp_servers.context-mode.tools.ctx_execute]\napproval_mode = "approve"\n');
-    assert.match(checkV1Leftovers("codex", s.home, { tmp: s.tmp, codexDir: env.CODEX_HOME }).detail, /config\.toml/);
+    assert.equal(checkV1Leftovers("codex", s.home, { tmp: s.tmp, codexDir: env.CODEX_HOME }).status, "PASS");
+    mkdirSync(path.join(env.CODEX_HOME, "context-mode"));
+    const d4 = checkV1Leftovers("codex", s.home, { tmp: s.tmp, codexDir: env.CODEX_HOME });
+    assert.equal(d4.status, "WARN");
+    assert.ok(d4.detail.includes("old context-mode data dir"), d4.detail);
   });
 
   // The real v1 1.0.169 file (package/configs/codex/config.toml) and its tool tables (Codex adapter removes
@@ -2686,7 +3217,47 @@ createInterface({ input: process.stdin }).on("line", (l) => {
     assert.equal(checkV1Leftovers("codex", s.home, { tmp: s.tmp }).status, "PASS");
   });
 
-  test("[D-DOC-RT-1] all 10 hosts: after setup, D4 is clean and D3 names no MCP entry for a host whose entry setup wrote", async (t) => {
+  // #1359 (HengYangDS, Codex 0.167.0, 2.1.7): Codex documents [mcp_servers.<id>.tools.<tool>] approval_mode as user config.
+  // D4 called the reporter's two approval tables "old context-mode config.toml section", doctor exited 1, and setup and
+  // ctx_upgrade then deleted them. v1.0.169 never wrote a tools table; its parent table ran the `context-mode` bin
+  // (D-1359-CODEX-TOOLS-1).
+  const V2_ENTRY = '[mcp_servers.context-mode]\ncommand = "/usr/bin/node"\nargs = ["/p/server.mjs", "--agent", "codex"]\n';
+  const APPROVALS = '\n[mcp_servers.context-mode.tools.ctx_execute]\napproval_mode = "auto"\n\n[mcp_servers.context-mode.tools.ctx_batch]\napproval_mode = "prompt"\n';
+
+  test("[#1359] D4 PASS for a v2 entry with the user's tool approval tables; a tools table under a v1 parent is still flagged", (t) => {
+    const s = sandbox(t);
+    mkdirSync(s.tmp, { recursive: true });
+    const file = path.join(s.home, ".codex", "config.toml");
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, V2_ENTRY + APPROVALS);
+    assert.deepEqual(detectV1("codex", s.home, { tmp: s.tmp }), []);
+    assert.equal(checkV1Leftovers("codex", s.home, { tmp: s.tmp }).status, "PASS");
+    writeFileSync(file, '[mcp_servers.context-mode]\ncommand = "context-mode"\n' + APPROVALS);
+    assert.deepEqual(detectV1("codex", s.home, { tmp: s.tmp }).map((f) => f.path),
+      ["[mcp_servers.context-mode]", "[mcp_servers.context-mode.tools.ctx_execute]", "[mcp_servers.context-mode.tools.ctx_batch]"]);
+  });
+
+  test("[#1359] ctx_upgrade keeps the user's approval tables and a user hook under hooks/codex/ byte for byte", async (t) => {
+    const s = sandbox(t);
+    const dir = path.join(s.home, ".codex");
+    mkdirSync(dir, { recursive: true });
+    const toml = path.join(dir, "config.toml");
+    const hooks = path.join(dir, "hooks.json");
+    // TOML basic string: JSON.stringify escapes the backslashes of a Windows path.
+    writeFileSync(toml, V2_ENTRY.replace('"/p/server.mjs"', JSON.stringify(path.join(s.pkgDir, "server.mjs"))) + APPROVALS);
+    writeFileSync(hooks, JSON.stringify({ hooks: { PostToolUse: [{ hooks: [{ type: "command", command: "node /Users/me/dotfiles/hooks/codex/notify.mjs" }] }] } }, null, 2));
+    const tomlBefore = readFileSync(toml, "utf8");
+    const hooksBefore = readFileSync(hooks, "utf8");
+    const deps = { project: { projectKey: "0123456789abcdef", worktree: path.join(s.home, "repo"), agent: "codex" },
+      env: { HOME: s.home, USERPROFILE: s.home, PATH: process.env.PATH }, signal: new AbortController().signal };
+    const reply = await asServer(s.pkgDir, () => runUpgrade({ mode: "upgrade" }, deps));
+    assert.ok(!reply.text.includes("| removed |"), reply.text);
+    assert.equal(readFileSync(hooks, "utf8"), hooksBefore);
+    assert.ok(readFileSync(toml, "utf8").includes(APPROVALS.trim()), readFileSync(toml, "utf8"));
+    assert.equal(readFileSync(toml, "utf8").includes(tomlBefore.slice(tomlBefore.indexOf("[mcp_servers.context-mode.tools"))), true);
+  });
+
+  test("[D-DOC-RT-1] all 11 hosts: after setup, D4 is clean and D3 names no MCP entry for a host whose entry setup wrote", async (t) => {
     const s = sandbox(t);
     mkdirSync(s.tmp, { recursive: true });
     const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: FILE_HOSTS, runId: "r1" });
@@ -2698,11 +3269,53 @@ createInterface({ input: process.stdin }).on("line", (l) => {
       const row = getAdapter(id);
       const d4 = checkV1Leftovers(id, s.home, { tmp: s.tmp, project });
       if (d4.status !== "PASS") bad.push(`${id} D4 ${d4.detail}`);
-      if (!ENTRY_HOSTS.includes(id)) continue; // claude-code, gemini, qwen, copilot-cli, pi: the host's own CLI installs the entry, D4 only
+      if (!ENTRY_HOSTS.includes(id)) continue; // claude-code, gemini, qwen, copilot-cli, pi, omp: the host's own CLI installs the entry, D4 only
       const d3 = await asServer(s.pkgDir, () => checkHostConfig(row, s.env, project));
       if (d3Parts(d3).includes("MCP entry")) bad.push(`${id} D3 ${d3.detail}`);
     }
     assert.deepEqual(bad, []);
+  });
+
+  // #1509 (2.2.20): ctx_doctor "D3 host config FAIL: wrong: MCP entry. Fix: context-mode setup --agents copilot-cli" right
+  // after setup passed, and the fix ran the same setup again. Setup installs Copilot CLI's MCP server with its own
+  // `copilot mcp add` (ADR-0023), which writes <COPILOT_HOME or ~/.copilot>/mcp-config.json; the live Copilot CLI
+  // 1.0.125 (temp HOME) wrote the entry below. D3 reads that entry, the one Copilot CLI loads.
+  function fakeCopilotMcp(s) {
+    const write = path.join(s.root, "copilot-mcp-add.mjs");
+    writeFileSync(write, `import { mkdirSync, writeFileSync } from "node:fs"; import { dirname } from "node:path";
+const [file, command, ...args] = process.argv.slice(2);
+mkdirSync(dirname(file), { recursive: true });
+writeFileSync(file, JSON.stringify({ mcpServers: { "context-mode": { tools: ["*"], type: "local", command, args } } }, null, 2));\n`);
+    writeFileSync(path.join(s.root, "bin", "copilot"), `#!/bin/sh
+f="\${COPILOT_HOME:-$HOME/.copilot}/mcp-config.json"
+case "$1 $2" in
+  "mcp list") if grep -q '"context-mode"' "$f" 2>/dev/null; then printf 'User servers:\\n  context-mode (local)\\n'; else echo "No MCP servers configured."; fi ;;
+  "mcp add") shift 3; [ "$1" = "--" ] && shift; "${process.execPath}" "${write}" "$f" "$@" ;;
+  "mcp remove") rm -f "$f" ;;
+esac
+exit 0
+`, { mode: 0o755 });
+  }
+
+  test("[#1509] copilot-cli: setup --agents copilot-cli, then D3 PASS on the entry `copilot mcp add` wrote; an entry for another agent or none names the MCP entry", { skip: process.platform === "win32" && "fake agent binaries are sh scripts" }, async (t) => {
+    for (const copilotHome of [undefined, "copilot-home"]) {
+      const s = sandbox(t);
+      fakeCopilotMcp(s);
+      const env = copilotHome === undefined ? s.env : { ...s.env, COPILOT_HOME: path.join(s.root, copilotHome) };
+      const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env, agents: ["copilot-cli"], runId: "r1" });
+      assert.equal(res.exitCode, 0, JSON.stringify(res.agents));
+      const file = path.join(env.COPILOT_HOME ?? path.join(s.home, ".copilot"), "mcp-config.json");
+      assert.ok(existsSync(file), "copilot mcp add wrote " + file);
+      const row = getAdapter("copilot-cli");
+      const d3 = await asServer(s.pkgDir, () => checkHostConfig(row, env, s.home));
+      assert.deepEqual([d3.status, d3.detail], ["PASS", "ok"], `COPILOT_HOME ${copilotHome}`);
+      const doc = JSON.parse(readFileSync(file, "utf8"));
+      doc.mcpServers["context-mode"].args = doc.mcpServers["context-mode"].args.map((a) => a === "copilot-cli" ? "gemini" : a);
+      writeFileSync(file, JSON.stringify(doc, null, 2));
+      assert.equal((await asServer(s.pkgDir, () => checkHostConfig(row, env, s.home))).detail, "wrong: MCP entry");
+      writeFileSync(file, JSON.stringify({ mcpServers: {} }));
+      assert.equal((await asServer(s.pkgDir, () => checkHostConfig(row, env, s.home))).detail, "wrong: MCP entry");
+    }
   });
 });
 
@@ -2738,6 +3351,46 @@ describe("ADR-0010 ctx_doctor agent issue path (D-DOCTOR-ISSUE-1)", { concurrenc
     assert.equal(d3.status, "FAIL");
     assert.equal(d3.detail, "wrong: MCP entry, hook entries");
     assert.equal(d3.fixCommand, "context-mode setup --agents codex");
+  });
+
+  // #1350 (emngny): under OpenCode 2 the line said "Node v26.3.0" (Bun 1.4.4's node-compat version). Under Bun the line
+  // names the host runtime and, on a line of its own, the PATH node. A Bun host (OpenCode 2, Pi) runs every hook in the host
+  // process (handleHook), so the PATH node runs ctx_execute javascript, not hooks: the line names it for ctx_execute.
+  test("[#1350] the environment line names the host's embedded Bun and the PATH node that ctx_execute runs", (t) => {
+    const h = home(t);
+    const env = { SHELL: "/bin/sh" };
+    const lines = (rt) => environmentLine(ctxOf(h, "opencode"), getAdapter("opencode"), env, "2.1.9", rt).split("\n");
+    const os = `${process.platform}-${process.arch}`;
+    assert.deepEqual(lines({ node: "v26.3.0", bun: "1.4.4", pathNode: "v24.22.2" }).slice(1), [
+      `Environment: ${os}, host runtime Bun 1.4.4 (node-compat v26.3.0)`,
+      "Environment: ctx_execute node v24.22.2 (PATH), shell /bin/sh",
+    ]);
+    // execute.ts: findRuntime("javascript") null is NO_RUNTIME, so with no PATH node the line says that, not "host Bun".
+    assert.equal(lines({ node: "v26.3.0", bun: "1.4.4", pathNode: null })[2], "Environment: ctx_execute node: none on PATH, shell /bin/sh");
+    for (const l of lines({ node: "v26.3.0", bun: "1.4.4", pathNode: "v24.22.2" })) assert.ok(!l.includes("hook"), l);
+    // D-DOCTOR-FIX-1: each line fits 80 columns, also with the Windows shell path.
+    for (const pathNode of ["v24.22.2", null]) {
+      const win = environmentLine(ctxOf(h, "opencode"), getAdapter("opencode"), { ComSpec: "C:\\WINDOWS\\system32\\cmd.exe" }, "2.1.9", { node: "v26.3.0", bun: "1.4.4", pathNode });
+      for (const l of win.split("\n").slice(1)) assert.ok([...l].length <= 80, l);
+    }
+    assert.deepEqual(lines({ node: "v24.15.0" }).slice(1), [`Environment: ${os}, Node v24.15.0, shell /bin/sh`]);
+  });
+
+  // #1350 profile: a sync `node --version` under Bun added one node start (~600-750 ms on the reporter's machine) to each
+  // ctx_doctor reply. runtimeInfo is async (runProcess), so doctorReply starts it beside the checks.
+  test("[#1350] runtimeInfo reads the PATH node under a Bun host and starts nothing under Node", { skip: process.platform === "win32" && "fake node is an sh script" }, async (t) => {
+    const h = home(t);
+    const bin = path.join(h, "bin");
+    mkdirSync(bin);
+    writeFileSync(path.join(bin, "node"), "#!/bin/sh\necho v24.22.2\n");
+    chmodSync(path.join(bin, "node"), 0o755);
+    const signal = new AbortController().signal;
+    const bunHost = { bun: "1.4.4", node: "v26.3.0" };
+    const pending = runtimeInfo({ PATH: bin }, signal, bunHost);
+    assert.ok(pending instanceof Promise);
+    assert.deepEqual(await pending, { node: "v26.3.0", bun: "1.4.4", pathNode: "v24.22.2" });
+    assert.deepEqual(await runtimeInfo({ PATH: path.join(h, "empty") }, signal, bunHost), { node: "v26.3.0", bun: "1.4.4", pathNode: null });
+    assert.deepEqual(await runtimeInfo({ PATH: bin }, signal, { bun: undefined, node: "v24.15.0" }), { node: "v24.15.0" });
   });
 
   test("[M5] doctor-issue/every-UNKNOWN-row-names-its-cause", async (t) => {
@@ -2831,5 +3484,347 @@ describe("ADR-0010 ctx_doctor agent issue path (D-DOCTOR-ISSUE-1)", { concurrenc
     assert.ok(cfg.includes("https://discord.gg/DCN9jUgN5v") && cfg.includes("https://contextmode.ai/docs/engine/doctor?utm_source=github"));
     const brief = readFileSync(path.join(import.meta.dirname, "..", ".github", "AGENT_ISSUE.md"), "utf8");
     assert.ok(brief.includes("agent-report.yml") && brief.includes("~/.context-mode/reports/doctor-"));
+  });
+});
+
+describe("ADR-0026 OMP doctor: agent omp, OMP plugin store, OMP verbs, host-limit info (D-OMP-DOCTOR-1)", { concurrency: CONC }, () => {
+  // ADR-0026 decision 7 and the support matrix rows 11, 19, 23, 25, 28; tests T27-T32, T34, T35 (doctor part of M6).
+  const KEY = "e".repeat(16);
+  const OMP = getAdapter("omp");
+  const PRINT_MODE = "Print mode sends no prompt event. Use omp or omp --mode rpc to keep prompts.";
+  const SCRIPTS = "Add < /dev/null in scripts.";
+  function tmp(t) {
+    const dir = mkdtempSync(path.join(tmpdir(), "cm-omp-doctor-"));
+    t.after(() => rmTempDir(dir));
+    return dir;
+  }
+  function ctxFor(home, agent = "omp", clientInfo = undefined) {
+    const projectDir = path.join(home, ".context-mode", "projects", KEY);
+    return {
+      project: { projectKey: KEY, projectDir, dbPath: path.join(projectDir, "context.db"), worktree: home, containmentRoot: home, agent, source: getAdapter(agent).projectSource },
+      sessionId: "s1", turn: 1, signal: new AbortController().signal, protocolVersion: "2025-06-18", ...(clientInfo ? { clientInfo } : {}),
+    };
+  }
+  const envOf = (home, extra = {}) => ({ HOME: home, USERPROFILE: home, PATH: process.env.PATH ?? "", ...extra });
+  const put = (file, value) => {
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, typeof value === "string" ? value : JSON.stringify(value), "utf8");
+  };
+  const lockFile = (home) => path.join(home, ".omp", "plugins", "omp-plugins.lock.json");
+  const pkgFile = (home) => path.join(home, ".omp", "plugins", "package.json");
+  function install(home, { enabled = true, dep = true } = {}) {
+    put(lockFile(home), { plugins: { "context-mode": { version: "2.1.10", enabled } }, settings: {} });
+    put(pkgFile(home), { name: "omp-plugins", private: true, ...(dep ? { dependencies: { "context-mode": "2.1.10" } } : {}) });
+  }
+  async function reply(home, agent = "omp", extra = {}, clientInfo = undefined) {
+    const { doctorReply } = await import("../src/core/tools/doctor.ts");
+    return doctorReply(ctxFor(home, agent, clientInfo), { env: envOf(home, extra), bundleDir: path.join(home, "no-bundle"), piCwd: undefined });
+  }
+  const runLine = (text) => text.split("\n").find((l) => l.startsWith(C.REPORT_COMMAND_PREFIX));
+
+  test("[ADR-0026 T27] lock and package.json name context-mode, enabled: D3 PASS names the lock file; reply says agent omp; no line names ~/.pi", async (t) => {
+    const home = tmp(t);
+    install(home);
+    const d3 = checkHostConfig(OMP, envOf(home), home);
+    assert.equal(d3.status, "PASS", JSON.stringify(d3));
+    assert.equal(d3.detail, lockFile(home));
+    const r = await reply(home);
+    assert.ok(r.text.includes("agent omp"), r.text);
+    assert.equal(r.text.includes(path.join(home, ".pi")), false, r.text);
+    assert.equal(r.text.includes("~/.pi"), false, r.text);
+    assert.equal(r.text.includes("context-mode doctor --agents omp") || r.text.includes("context-mode setup --agents omp"), false, r.text);
+    assert.ok(["omp plugin list", "omp plugin install context-mode"].map((c) => C.REPORT_COMMAND_PREFIX + c).includes(runLine(r.text)), runLine(r.text));
+  });
+
+  test("[ADR-0026 T28] no lock entry, or no package.json dependency: D3 FAIL, fix omp plugin install context-mode", (t) => {
+    const empty = tmp(t);
+    const a = checkHostConfig(OMP, envOf(empty), empty);
+    assert.equal(a.status, "FAIL");
+    assert.equal(a.fixCommand, "omp plugin install context-mode");
+    const noDep = tmp(t);
+    install(noDep, { dep: false });
+    const b = checkHostConfig(OMP, envOf(noDep), noDep);
+    assert.equal(b.status, "FAIL", JSON.stringify(b));
+    assert.equal(b.fixCommand, "omp plugin install context-mode");
+    assert.ok(b.detail.includes(pkgFile(noDep)), b.detail);
+  });
+
+  // #1574: `omp plugin marketplace add mksglu/context-mode` then `omp plugin install context-mode@context-mode` writes no npm
+  // manifest: the lock entry, installed_plugins.json (its installPath) and node_modules/context-mode -> installPath (layout of a
+  // live OMP 19.8.6 install). D3 read only the npm package.json dependency, so a working Marketplace install was a FAIL that
+  // asked for a second, npm, install.
+  function marketInstall(home, { enabled = true, extension = true, record = true } = {}) {
+    const dir = path.join(home, ".omp", "plugins");
+    const installPath = path.join(dir, "cache", "plugins", "context-mode___context-mode___2.2.22");
+    put(path.join(installPath, "package.json"), { name: "context-mode", version: "2.2.22", omp: { extensions: ["./omp/index.js"] } });
+    if (extension) put(path.join(installPath, "omp", "index.js"), "export default () => {};\n");
+    mkdirSync(path.join(dir, "node_modules"), { recursive: true });
+    symlinkSync(installPath, path.join(dir, "node_modules", "context-mode"), "junction");
+    put(lockFile(home), { plugins: { "context-mode": { version: "2.2.22", enabledFeatures: null, enabled } }, settings: {} });
+    const rec = { scope: "user", installPath, version: "2.2.22", installedAt: "2026-12-21T00:00:00.000Z", lastUpdated: "2026-12-21T00:00:00.000Z" };
+    if (record) put(path.join(dir, "installed_plugins.json"), { version: 2, plugins: { "context-mode@context-mode": [rec] } });
+    return { dir, installPath };
+  }
+
+  test("[#1574] D-1574-OMP-MARKET-1: an enabled Marketplace install with its extension entry is D3 PASS, no npm package.json", (t) => {
+    const home = tmp(t);
+    marketInstall(home);
+    assert.equal(existsSync(pkgFile(home)), false);
+    const d3 = checkHostConfig(OMP, envOf(home), home);
+    assert.equal(d3.status, "PASS", JSON.stringify(d3));
+    assert.equal(d3.detail, lockFile(home));
+  });
+
+  test("[#1574] D-1574-OMP-MARKET-1: a disabled or stale Marketplace install stays D3 FAIL with OMP's own fix", (t) => {
+    const off = tmp(t);
+    marketInstall(off, { enabled: false });
+    const a = checkHostConfig(OMP, envOf(off), off);
+    assert.equal(a.status, "FAIL", JSON.stringify(a));
+    assert.equal(a.fixCommand, C.OMP_ENABLE_COMMAND);
+    const stale = tmp(t);
+    const { dir } = marketInstall(stale, { extension: false });
+    const b = checkHostConfig(OMP, envOf(stale), stale);
+    assert.equal(b.status, "FAIL", JSON.stringify(b));
+    assert.equal(b.fixCommand, "omp plugin install context-mode@context-mode");
+    assert.ok(b.detail.includes(path.join(dir, "node_modules", "context-mode", "omp", "index.js")), "names the entry OMP loads: " + b.detail);
+    const gone = tmp(t);
+    const g = marketInstall(gone);
+    rmSync(g.installPath, { recursive: true, force: true });
+    const c = checkHostConfig(OMP, envOf(gone), gone);
+    assert.equal(c.status, "FAIL", JSON.stringify(c));
+    assert.equal(c.fixCommand, "omp plugin install context-mode@context-mode");
+    const noRecord = tmp(t);
+    marketInstall(noRecord, { record: false });
+    const d = checkHostConfig(OMP, envOf(noRecord), noRecord);
+    assert.equal(d.status, "FAIL", JSON.stringify(d));
+    assert.equal(d.fixCommand, "omp plugin install context-mode");
+  });
+
+  // #1415 (D-OMP-STORE-PATH-1): OMP keeps its plugin store at (xdgData ?? configRoot)/plugins, configRoot = HOME/(PI_CONFIG_DIR
+  // or .omp). xdgData = $XDG_DATA_HOME/omp only on linux and darwin, only when that dir exists and the agent dir is OMP's default
+  // (PI_CODING_AGENT_DIR unset or <configRoot>/agent). mcp.json and config.yml stay in <configRoot>/agent. Expected paths come
+  // from OMP 19.1.1's own pi-utils src/dirs.ts run under the same env (the oracle table in D-OMP-STORE-PATH-1), not from our code.
+  const OMP_XDG_SKIP = process.platform === "win32" && "OMP reads XDG_DATA_HOME on linux and darwin only";
+  function installIn(storeDir) {
+    put(path.join(storeDir, "omp-plugins.lock.json"), { plugins: { "context-mode": { version: "2.2.2", enabled: true } }, settings: {} });
+    put(path.join(storeDir, "package.json"), { name: "omp-plugins", private: true, dependencies: { "context-mode": "2.2.2" } });
+  }
+  const ompStoreCases = (h) => {
+    const xdg = path.join(h, ".local", "share");
+    return [
+      { label: "XDG_DATA_HOME set and $XDG_DATA_HOME/omp exists", env: { XDG_DATA_HOME: xdg }, store: path.join(xdg, "omp", "plugins") },
+      { label: "reporter: XDG_DATA_HOME + PI_CONFIG_DIR=.config/pi", env: { XDG_DATA_HOME: xdg, PI_CONFIG_DIR: ".config/pi" }, store: path.join(xdg, "omp", "plugins") },
+      { label: "PI_CONFIG_DIR=.config/pi only", env: { PI_CONFIG_DIR: ".config/pi" }, store: path.join(h, ".config", "pi", "plugins") },
+      { label: "XDG_DATA_HOME set, no $XDG_DATA_HOME/omp dir", env: { XDG_DATA_HOME: path.join(h, "nope") }, store: path.join(h, ".omp", "plugins") },
+      { label: "XDG_DATA_HOME + non-default PI_CODING_AGENT_DIR turns XDG off", env: { XDG_DATA_HOME: xdg, PI_CODING_AGENT_DIR: path.join(h, "x") }, store: path.join(h, ".omp", "plugins"), xdgDir: true },
+      { label: "XDG_DATA_HOME + PI_CODING_AGENT_DIR = OMP's default agent dir keeps XDG", env: { XDG_DATA_HOME: xdg, PI_CODING_AGENT_DIR: path.join(h, ".omp", "agent") }, store: path.join(xdg, "omp", "plugins") },
+    ];
+  };
+
+  test("[#1415] D3 reads OMP's plugin store where OMP keeps it: $XDG_DATA_HOME/omp/plugins, the PI_CONFIG_DIR root, else ~/.omp/plugins", { skip: OMP_XDG_SKIP }, (t) => {
+    for (let i = 0; i < ompStoreCases("").length; i++) {
+      const home = tmp(t);
+      const c = ompStoreCases(home)[i];
+      if (c.xdgDir) mkdirSync(path.join(c.env.XDG_DATA_HOME, "omp"), { recursive: true });
+      installIn(c.store);
+      const d3 = checkHostConfig(OMP, envOf(home, c.env), home);
+      assert.equal(d3.status, "PASS", `${c.label}: ${JSON.stringify(d3)}`);
+      assert.equal(d3.detail, path.join(c.store, "omp-plugins.lock.json"), c.label);
+    }
+  });
+
+  test("[#1415] D3 FAIL under XDG names the lock file OMP reads, and the fix is OMP's own verb", { skip: OMP_XDG_SKIP }, (t) => {
+    const home = tmp(t);
+    const xdg = path.join(home, ".local", "share");
+    mkdirSync(path.join(xdg, "omp", "plugins"), { recursive: true });
+    const d3 = checkHostConfig(OMP, envOf(home, { XDG_DATA_HOME: xdg, PI_CONFIG_DIR: ".config/pi" }), home);
+    assert.equal(d3.status, "FAIL", JSON.stringify(d3));
+    assert.equal(d3.fixCommand, "omp plugin install context-mode");
+    assert.ok(d3.detail.includes(path.join(xdg, "omp", "plugins", "omp-plugins.lock.json")), d3.detail);
+    assert.equal(d3.detail.includes(path.join(home, ".omp")), false, d3.detail);
+  });
+
+  test("[#1415] the OMP import info line reads config.yml and mcp.json in <PI_CONFIG_DIR root>/agent; XDG never moves them", async (t) => {
+    const { ompInfoLines } = await import("../src/core/ops/doctor-config.ts");
+    const home = tmp(t);
+    const agentDir = path.join(home, ".config", "pi", "agent");
+    put(path.join(agentDir, "config.yml"), "enabledProviders: [claude]\n");
+    put(path.join(home, ".claude.json"), { mcpServers: { "context-mode": { command: "node", args: ["server.mjs"] } } });
+    const xdg = path.join(home, ".local", "share");
+    mkdirSync(path.join(xdg, "omp"), { recursive: true });
+    const info = C.OMP_IMPORT_INFO(path.join(home, ".claude.json"), path.join(agentDir, "mcp.json"));
+    const lines = ompInfoLines(envOf(home, { PI_CONFIG_DIR: ".config/pi", XDG_DATA_HOME: xdg }), undefined);
+    assert.ok(lines.includes(info), lines.join("\n"));
+    put(path.join(agentDir, "mcp.json"), { disabledServers: ["context-mode"] });
+    assert.equal(ompInfoLines(envOf(home, { PI_CONFIG_DIR: ".config/pi", XDG_DATA_HOME: xdg }), undefined).includes(info), false);
+  });
+
+  test("[ADR-0026 T29] lock says enabled false: D3 FAIL, fix omp plugin enable context-mode; the closing line names it", async (t) => {
+    const home = tmp(t);
+    install(home, { enabled: false });
+    const d3 = checkHostConfig(OMP, envOf(home), home);
+    assert.equal(d3.status, "FAIL");
+    assert.equal(d3.fixCommand, "omp plugin enable context-mode");
+    assert.ok(d3.detail.includes(lockFile(home)), d3.detail);
+    const r = await reply(home);
+    assert.equal(runLine(r.text), C.REPORT_COMMAND_PREFIX + "omp plugin enable context-mode");
+  });
+
+  test("[ADR-0026 M6] old context-mode version: D1 update line is omp plugin upgrade context-mode", () => {
+    assert.equal(d1UpdateCommand("omp", {}, undefined), "omp plugin upgrade context-mode");
+    assert.equal(d1UpdateCommand("omp", { PI_CODING_AGENT_DIR: "/x/pi-agent" }, undefined), "omp plugin upgrade context-mode");
+  });
+
+  test("[ADR-0026 T30] OMP 14.6.6 gets the floor line with omp update; 18.20.0 and an unknown version do not", async (t) => {
+    const { ompInfoLines } = await import("../src/core/ops/doctor-config.ts");
+    const home = tmp(t);
+    const floor = "OMP 14.6.6 is older than the tested floor 14.7.0. Update it with: omp update";
+    assert.ok(ompInfoLines(envOf(home), "14.6.6").includes(floor));
+    assert.equal(ompInfoLines(envOf(home), "18.20.0").some((l) => l.includes("tested floor")), false);
+    assert.equal(ompInfoLines(envOf(home), undefined).some((l) => l.includes("tested floor")), false);
+    install(home);
+    const r = await reply(home, "omp", {}, { name: "omp", version: "14.6.6" });
+    assert.ok(r.text.includes(floor), r.text);
+  });
+
+  test("[ADR-0026 rows 11, 28] the OMP reply names the print-mode host limit and the script line", async (t) => {
+    const { ompInfoLines } = await import("../src/core/ops/doctor-config.ts");
+    const home = tmp(t);
+    const lines = ompInfoLines(envOf(home), "18.20.0");
+    assert.ok(lines.includes(PRINT_MODE), lines.join("\n"));
+    assert.ok(lines.includes(SCRIPTS), lines.join("\n"));
+    install(home);
+    const r = await reply(home);
+    assert.ok(r.text.includes(PRINT_MODE) && r.text.includes(SCRIPTS), r.text);
+  });
+
+  test("[ADR-0026 T34] MCP import on and disabledServers without context-mode: info line names mcp.json and the fix; off or listed: no line", async (t) => {
+    const { ompInfoLines } = await import("../src/core/ops/doctor-config.ts");
+    const home = tmp(t);
+    const mcp = path.join(home, ".omp", "agent", "mcp.json");
+    put(path.join(home, ".omp", "agent", "config.yml"), "enabledProviders: [claude]\n");
+    put(path.join(home, ".claude.json"), { mcpServers: { "context-mode": { command: "context-mode" } } });
+    put(mcp, { mcpServers: {} });
+    const on = ompInfoLines(envOf(home), "18.20.0").filter((l) => l.includes(mcp));
+    assert.equal(on.length, 1, ompInfoLines(envOf(home), "18.20.0").join("\n"));
+    assert.ok(on[0].includes("disabledServers") && on[0].includes(path.join(home, ".claude.json")), on[0]);
+    put(mcp, { disabledServers: ["context-mode"] });
+    assert.equal(ompInfoLines(envOf(home), "18.20.0").some((l) => l.includes("disabledServers")), false);
+    put(mcp, { mcpServers: {} });
+    put(path.join(home, ".omp", "agent", "config.yml"), "disabledProviders: [claude]\n");
+    assert.equal(ompInfoLines(envOf(home), "18.20.0").some((l) => l.includes("disabledServers")), false);
+  });
+
+  test("[ADR-0026 T31, T32] PI_CODING_AGENT_DIR alone and Pi-Bolt stay Pi: no OMP line, Pi's own commands", async (t) => {
+    for (const [extra, client] of [[{ PI_CODING_AGENT_DIR: "pi-agent" }, undefined], [{ PI_BOLT: "1" }, { name: "pi-bolt", version: "1.0.0" }]]) {
+      const home = tmp(t);
+      const env = Object.fromEntries(Object.entries(extra).map(([k, v]) => [k, k === "PI_CODING_AGENT_DIR" ? path.join(home, v) : v]));
+      const r = await reply(home, "pi", env, client);
+      assert.equal(r.text.includes("agent omp"), false, r.text);
+      assert.equal(r.text.includes("OMP") || r.text.includes("omp plugin") || r.text.includes(".omp"), false, r.text);
+      assert.ok(["pi list", "pi install npm:context-mode"].map((c) => C.REPORT_COMMAND_PREFIX + c).includes(runLine(r.text)), runLine(r.text));
+      assert.equal(d1UpdateCommand("pi", envOf(home, env), undefined), "pi update --extensions");
+    }
+  });
+
+  test("[ADR-0026 T35] Pi doctor reply keeps its rows and lines: same row ids, Pi D3 file, no OMP text", async (t) => {
+    const home = tmp(t);
+    const r = await reply(home, "pi");
+    const d3 = checkHostConfig(getAdapter("pi"), envOf(home), home);
+    assert.equal(d3.fixCommand, "pi install npm:context-mode");
+    assert.ok(d3.detail.includes(path.join(home, ".pi", "agent", "settings.json")), d3.detail);
+    assert.equal(r.text.includes("OMP") || r.text.includes("omp "), false, r.text);
+  });
+
+  test("[ADR-0026 P5] context-mode doctor --agents omp spawns `omp plugin list` once per doctor call (D-OMP-DOCTOR-PERF-1)", { skip: process.platform === "win32" && "the fake omp is a sh script" }, async (t) => {
+    const home = tmp(t);
+    install(home);
+    const bin = path.join(home, "bin");
+    const pkgDir = path.join(home, "pkg");
+    const log = path.join(home, "omp.log");
+    mkdirSync(bin, { recursive: true });
+    mkdirSync(pkgDir, { recursive: true });
+    for (const f of ["server.mjs", "hook.mjs"]) writeFileSync(path.join(pkgDir, f), "process.exit(0);\n");
+    writeFileSync(path.join(bin, "omp"), `#!/bin/sh\necho "$@" >> "${log}"\ncase "$1 $2" in "plugin list") echo "context-mode 2.1.10" ;; esac\nexit 0\n`);
+    chmodSync(path.join(bin, "omp"), 0o755);
+    const env = envOf(home, { PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}` });
+    const lists = () => (existsSync(log) ? readFileSync(log, "utf8") : "").split("\n").filter((l) => l === "plugin list").length;
+    for (const call of [1, 2]) {
+      const res = await runDoctor({ home, pkgDir, env, cwd: home, agents: ["omp"] });
+      // the verify checks ran (a list check is there), so a skipped verify cannot pass this test
+      assert.ok(res.agents[0].checks.some((c) => c.name === "list" && c.ok), JSON.stringify(res.agents[0]));
+      assert.equal(lists(), call, `doctor call ${call}: omp plugin list ran ${lists()} times in total`);
+    }
+  });
+});
+
+describe("ADR-0026 OMP upgrade: omp plugin upgrade, no write under ~/.pi, one plugin root per package (D-OMP-UPGRADE-1)", () => {
+  // ADR-0026 decision 8 and support matrix rows 16, 20; test T33 (upgrade part of M6). Serial: the tests set process.argv[1].
+  const REPO = realpathSync.native(path.resolve(import.meta.dirname, ".."));
+  function tmp(t) {
+    const dir = realpathSync.native(mkdtempSync(path.join(tmpdir(), "cm-omp-upgrade-")));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    return dir;
+  }
+  const envOf = (home, extra = {}) => ({ HOME: home, USERPROFILE: home, PATH: process.env.PATH ?? "", ...extra });
+  const deps = (home, agent, extra = {}) => ({ project: { projectKey: "0123456789abcdef", worktree: path.join(home, "repo"), agent }, env: envOf(home, extra), signal: new AbortController().signal });
+  // The running bundle is the package dir: argv[1] = <pkg>/server.mjs, as when the host starts the server.
+  async function withArgv(file, fn) {
+    const was = process.argv[1];
+    process.argv[1] = file;
+    try { return await fn(); } finally { process.argv[1] = was; }
+  }
+  function tree(dir) {
+    const out = [];
+    const walk = (d) => { for (const e of readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else out.push(path.relative(dir, p) + "=" + sha256(readFileSync(p))); } };
+    if (existsSync(dir)) walk(dir);
+    return out.sort();
+  }
+  function installOmp(home) {
+    const dir = path.join(home, ".omp", "plugins");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, "omp-plugins.lock.json"), JSON.stringify({ plugins: { "context-mode": { version: "2.1.10", enabled: true } }, settings: {} }), "utf8");
+    writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "omp-plugins", private: true, dependencies: { "context-mode": "2.1.10" } }), "utf8");
+  }
+
+  test("[ADR-0026 T33] hostConfigPath(omp) is null: OMP has no MCP entry from context-mode", async () => {
+    const { hostConfigPath } = await import("../src/core/ops/host-write.ts");
+    assert.equal(hostConfigPath("omp", "/h", {}), null);
+    assert.equal(hostConfigPath("omp", "/h", { PI_CODING_AGENT_DIR: "/p" }), null);
+  });
+
+  test("[ADR-0026 T33] ctx_upgrade on OMP: host row omp plugin upgrade context-mode; no plugin-root row; home tree unchanged, nothing under ~/.pi", async (t) => {
+    const home = tmp(t);
+    installOmp(home);
+    const before = tree(home);
+    const reply = await withArgv(path.join(REPO, "server.mjs"), () => runUpgrade({ mode: "upgrade" }, deps(home, "omp")));
+    assert.equal(reply.isError, false);
+    assert.ok(reply.text.includes(C.UPGRADE_HOST_AREA) && reply.text.includes("omp plugin upgrade context-mode"), reply.text);
+    assert.equal(reply.text.includes(C.UPGRADE_PLUGIN_ROOT_AREA), false, reply.text);
+    assert.equal(reply.text.includes(".pi"), false, reply.text);
+    assert.equal(reply.text.includes("pi update"), false, reply.text);
+    assert.deepEqual(tree(home), before);
+    assert.equal(existsSync(path.join(home, ".pi")), false);
+  });
+
+  test("[ADR-0026 T31] ctx_upgrade on OMP with PI_CODING_AGENT_DIR set writes nothing there", async (t) => {
+    const home = tmp(t);
+    installOmp(home);
+    const piDir = path.join(home, "pi-agent");
+    const reply = await withArgv(path.join(REPO, "server.mjs"), () => runUpgrade({ mode: "upgrade" }, deps(home, "omp", { PI_CODING_AGENT_DIR: piDir })));
+    assert.ok(reply.text.includes("omp plugin upgrade context-mode"), reply.text);
+    assert.equal(existsSync(piDir), false);
+  });
+
+  test("[ADR-0026 decision 8] the in-process plugin root is the package dir (the dir of package.json), so <pkg>/omp, <pkg>/pi and <pkg> are one install", () => {
+    for (const id of ["omp", "pi", "opencode"]) assert.equal(resolvePluginRootOf(getAdapter(id), envOf(tmpdir())), REPO, id);
+  });
+
+  test("[ADR-0026 decision 8] ctx_upgrade on Pi: no plugin-root row when the bundle is the package dir; Pi keeps pi update", async (t) => {
+    const home = tmp(t);
+    const reply = await withArgv(path.join(REPO, "server.mjs"), () => runUpgrade({ mode: "upgrade" }, deps(home, "pi")));
+    assert.ok(reply.text.includes(C.UPGRADE_HOST_COMMAND.pi), reply.text);
+    assert.equal(reply.text.includes(C.UPGRADE_PLUGIN_ROOT_AREA), false, reply.text);
+    assert.equal(reply.text.includes("omp "), false, reply.text);
   });
 });

@@ -9,8 +9,10 @@
 import "./e2e/_parity-net-shim.mjs";
 import { test, before, after, describe } from "node:test";
 import { CONC } from "./_lib/concurrency.mjs";
+import { quietMs, spin } from "./_lib/timing.mjs";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, readFileSync, realpathSync, existsSync, unlinkSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, readFileSync, realpathSync, existsSync, unlinkSync, readdirSync } from "node:fs";
+import zlib from "node:zlib";
 import { tmpdir } from "node:os";
 import { join, dirname, resolve } from "node:path";
 import { readAutoMemory } from "../src/core/index/auto-memory.ts";
@@ -35,9 +37,13 @@ import { ctxStats } from "../src/core/tools/stats.ts";
 import { ctxPurge } from "../src/core/tools/purge.ts";
 import { buildReport, buildReportHead } from "../src/core/ops/report.ts";
 import http, { createServer } from "node:http";
+import https from "node:https";
+import { createServer as createTcpServer } from "node:net";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { safeFetch } from "../src/core/sandbox/fetch.ts";
+import dns from "node:dns";
+import { syncBuiltinESMExports } from "node:module";
 import { spawn, execFileSync, spawnSync } from "node:child_process";
 
 // Stage 1 (concurrent): the pure block, the HTML section and the parity section. None of them sets a proxy variable.
@@ -670,13 +676,24 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
         assert.deepEqual(units, [{ ord: 0, body: "a 1" }, { ord: 2, body: "b 2" }, { ord: 3, body: "c 3" }]);
       });
 
-      test("[r3] units/222KB: one pass stays linear (2000-line log under 50 ms)", () => {
+      test("[r3] units/222KB: one pass stays linear (2000-line log under 50 ms)", async () => {
         const text = Array.from({ length: 2000 }, (_, i) => `2026-10-04T03:03:${i} INFO svc=gateway req=${i.toString(16)} latency=${i}ms GET /v1/users 200 ` + "x".repeat(80)).join("\n");
-        const t0 = process.hrtime.bigint();
-        const units = buildUnits(text);
-        const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+        // D-CI-TIMING-QUIET-1: the lowest of 3 passes, so one runner burst does not decide the bound.
+        const { ms, value: units } = await quietMs(() => buildUnits(text));
         assert.equal(units.length, 2000);
         assert.ok(ms < 50, String(ms));
+      });
+
+      // The one CI red of the test above (Windows node 26: 74.7 ms; green Windows runs p50 3.6-5.2 ms, local 0.33 ms) was CPU
+      // preemption or GC on a loaded 4-core runner during its one pass. Seam: the time measure (tests/_lib/timing.mjs
+      // quietMs), with a pass of a known cost (1 ms) and a runner burst of 60 ms on one of the first 3 passes. A linear pass
+      // stays under 50 ms wherever the burst lands; a quadratic one (hundreds of ms on every pass) still fails.
+      test("[r3] units/222KB measure: a load burst on one pass does not decide the 50 ms bound", async () => {
+        for (let at = 0; at < 3; at++) {
+          let k = 0;
+          const { ms } = await quietMs(() => { spin(1 + (k++ === at ? 60 : 0)); });
+          assert.ok(ms < 50, `burst on pass ${at}: ${ms.toFixed(1)} ms`);
+        }
       });
 
       test("D-UNITS-BOUND-1: units stay linear when one long line parents many short ones", () => {
@@ -1443,6 +1460,77 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
         }
       });
 
+      // #1554: SQLite length() counts code points, JS .length counts UTF-16 units; a word of letters outside the BMP
+      // (Deseret, Gothic, CJK Extension B) got a length window twice its size and one swapped letter cost 2 edits.
+      test("[search-L4] typo correction counts code points: a one-letter typo in a word outside the BMP finds the chunk (#1554)", async () => {
+        const { db, root, project } = await freshDb("1554".repeat(4));
+        try {
+          const cases = [
+            ["\u{10428}\u{10429}\u{1042A}\u{1042B}\u{1042C}\u{1042D}", "\u{10428}\u{10429}\u{1042A}\u{1042B}\u{1042C}\u{1042E}"], // Deseret
+            ["\u{10330}\u{10331}\u{10332}\u{10333}\u{10334}\u{10335}", "\u{10330}\u{10331}\u{10332}\u{10339}\u{10334}\u{10335}"], // Gothic
+            ["\u{20001}\u{20002}\u{20003}\u{20004}\u{20005}", "\u{20001}\u{20002}\u{20009}\u{20004}\u{20005}"], // CJK Extension B
+            ["\u0434\u0435\u043B\u044C\u0444\u0438\u043D", "\u0434\u0435\u043B\u044C\u0444\u043E\u043D"], // Cyrillic (BMP)
+          ];
+          const ids = cases.map(([word]) => ftsInsert(db, src({ sessionId: "s1", worktree: project.worktree }), [{ ord: 0, text: `alpha ${word} omega`, bytes: 64 }]));
+          cases.forEach(([word, typo], i) => {
+            assert.deepEqual(ftsQuery(db, typo, "session", project, "s1", 10, 0).map((h) => h.sourceId), [ids[i]], `${[...word].length}-letter word, typo ${typo}`);
+          });
+        } finally {
+          closeDb(db);
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
+      // #1584: unicode61 keeps a run of CJK letters as one token, the porter pass matches a term only as a token prefix, and
+      // the trigram pass needs 3+ characters, so a 1-2 letter CJK word inside a run had no way to a hit.
+      test("[#1584] D-1584-CJK-SHORT-1: a 2-letter CJK word inside a longer run finds its chunk; other queries are unchanged", async () => {
+        const { db, root, project } = await freshDb("1584".repeat(4));
+        try {
+          const text = "数据库管理系统设计指南。本系统支持中文检索与全文索引。東京の天気は晴れです。한국어검색엔진";
+          const id = ftsInsert(db, src({ sessionId: "s1", worktree: project.worktree }), [{ ord: 0, text, bytes: Buffer.byteLength(text) }]);
+          const other = ftsInsert(db, src({ sessionId: "s1", worktree: project.worktree }), [{ ord: 0, text: "plain english words only", bytes: 24 }]);
+          for (const q of ["管理", "系统", "检索", "天気", "검색", "数据库", "据库管", "全文索引", "東京", "系统 管理"]) {
+            assert.deepEqual(ftsQuery(db, q, "session", project, "s1", 10, 0).map((h) => h.sourceId), [id], q);
+          }
+          assert.deepEqual(ftsQuery(db, "火星", "session", project, "s1", 10, 0), [], "a CJK word not in the text has no hit");
+          assert.deepEqual(ftsQuery(db, "english", "session", project, "s1", 10, 0).map((h) => h.sourceId), [other]);
+        } finally {
+          closeDb(db);
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
+      // #1596 D-1596-TOKEN-CUT-1: a single line over MAX_CHUNK_BYTES was cut at a code point, so a token across the cut
+      // was whole in no chunk and its full spelling had no hit. The cut stays (the ordered read rebuilds the text from the
+      // chunk sizes); the chunk before it carries the whole token in its title, which both FTS tables index.
+      test("[#1596] D-1596-TOKEN-CUT-1: a token across the 4096-byte cut is whole in one chunk and found by its full spelling", async () => {
+        const { db, root, project } = await freshDb("1596".repeat(4));
+        try {
+          const token = "zqxjkvbnmstraddlepqrstuvwx";
+          const head = "word ".repeat(Math.floor((C.MAX_CHUNK_BYTES - 18) / 5));
+          const pad = "a".repeat(C.MAX_CHUNK_BYTES - 18 - head.length);
+          const text = head + pad + " " + token + " tail words after the token";
+          const chunks = chunkText(text, "text");
+          assert.equal(chunks.map((c) => c.text).join(""), text, "the chunks partition the text");
+          for (const c of chunks) assert.ok(c.bytes <= C.MAX_CHUNK_BYTES && c.bytes === Buffer.byteLength(c.text), String(c.bytes));
+          assert.deepEqual(chunks.map((c) => c.title), [token, undefined], "the chunk before the cut names the token");
+          assert.ok(!chunks[0].text.includes(token) && chunks[0].text.endsWith(token.slice(0, 17)), "the cut stays where it was");
+          const id = ftsInsert(db, src({ sessionId: "s1", worktree: project.worktree }), chunks);
+          assert.deepEqual(ftsQuery(db, token, "session", project, "s1", 10, 0).map((h) => h.sourceId), [id]);
+          assert.deepEqual(ftsQuery(db, token.slice(3, 22), "session", project, "s1", 10, 0).map((h) => h.sourceId), [id], "the trigram pass finds a part across the cut");
+          assert.deepEqual(chunkText("x".repeat(C.MAX_CHUNK_BYTES - 1) + " y", "text").map((c) => c.title), [undefined, undefined], "a cut between two words names no token");
+          const long = "b".repeat(C.MAX_CHUNK_BYTES + 100);
+          const cut = chunkText(long, "text");
+          assert.equal(cut.map((c) => c.text).join(""), long, "a token longer than a chunk is still cut, nothing lost");
+          assert.ok(cut.every((c) => c.bytes <= C.MAX_CHUNK_BYTES));
+          const small = chunkText("x ".repeat(100) + "c".repeat(5000), "text", 48);
+          assert.equal(small.map((c) => c.text).join(""), "x ".repeat(100) + "c".repeat(5000));
+        } finally {
+          closeDb(db);
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
       test("ftsQuery and rankTexts treat a NUL character as a word break, never an FTS5 error (D-SEARCH-6)", async () => {
         const { db, root, project } = await freshDb("9a".repeat(8));
         try {
@@ -1617,6 +1705,64 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
         const out = highlight(body, "postgress", C.SNIPPET_MAX_BYTES);
         assert.ok(out.includes(target), out.slice(0, 200));
       });
+
+      // #1523: the store matches with porter + unicode61 remove_diacritics 2 (D-SEARCH-3, V24). The window
+      // must sit on the row word the tokenizer matched, as v1 did from FTS5 highlight() offsets.
+      const buildLog = (n) => Array.from({ length: n }, (_, i) => `[10:00:${String(i).padStart(2, "0")}] INFO step ${i} ok: compiled module m${i}.js in ${10 + i} ms`).join("\n");
+
+      test("[search-L5] a stem hit places the window on the stemmed row word (failing finds failed) (#1523)", () => {
+        const target = "[10:00:41] ERROR step 41 failed: module m41.js exited 1";
+        const body = buildLog(40) + "\n" + target;
+        assert.ok(bytes(body) > C.SNIPPET_MAX_BYTES);
+        const out = highlight(body, "failing", C.SNIPPET_MAX_BYTES);
+        assert.ok(out.includes(target), out.slice(0, 200));
+        assert.ok(bytes(out) <= C.SNIPPET_MAX_BYTES);
+        assert.ok(body.includes(out), "snippet is one contiguous slice of the stored text");
+      });
+
+      test("[search-L5] an accent-folded hit places the window on the accented row word, both ways (#1523)", () => {
+        const target = "[10:00:41] ERREUR étape 41: échec du déploiement";
+        const body = buildLog(40) + "\n" + target;
+        const out = highlight(body, "deploiement", C.SNIPPET_MAX_BYTES);
+        assert.ok(out.includes(target), out.slice(0, 200));
+        assert.ok(bytes(out) <= C.SNIPPET_MAX_BYTES);
+        const plain = "[10:00:41] ERREUR etape 41: echec du deploiement";
+        const out2 = highlight(buildLog(40) + "\n" + plain, "déploiement", C.SNIPPET_MAX_BYTES);
+        assert.ok(out2.includes(plain), out2.slice(0, 200));
+      });
+
+      test("[search-L5] one query word as typed and one by stem: the line with both wins (#1523)", () => {
+        const target = "[10:00:41] ERROR build step 41 failed: module m41.js exited 1";
+        const body = "build ok\n" + buildLog(40) + "\n" + target;
+        const out = highlight(body, "build failing", C.SNIPPET_MAX_BYTES);
+        assert.ok(out.includes(target), out.slice(0, 200));
+        assert.ok(bytes(out) <= C.SNIPPET_MAX_BYTES);
+      });
+
+      test("[search-L5] ftsQuery: a stem or accent hit returns the matched line in its snippet (#1523)", async () => {
+        const root = mkdtempSync(join(tmpdir(), "cm-snip-stem-"));
+        const projectKey = "d".repeat(16);
+        const project = { projectKey, projectDir: join(root, "projects", projectKey), dbPath: join(root, "projects", projectKey, "context.db"),
+          worktree: root, containmentRoot: root, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR" };
+        const db = await openDb(project);
+        try {
+          const stem = "[10:00:41] ERROR step 41 failed: module m41.js exited 1";
+          const accent = "[10:00:42] ERREUR étape 42: échec du déploiement";
+          const text = buildLog(25) + "\n" + stem + "\n" + buildLog(25) + "\n" + accent;
+          assert.ok(bytes(text) <= C.MAX_CHUNK_BYTES, String(bytes(text)));
+          ftsInsert(db, { projectKey: project.projectKey, sessionId: "s1", worktree: root, agent: "claude-code", kind: "content", label: "build.log", bytes: 0, chunkCount: 1, createdAt: Date.now() },
+            [{ ord: 0, text, bytes: bytes(text) }]);
+          for (const [q, want] of [["failing", stem], ["deploiement", accent]]) {
+            const hits = ftsQuery(db, q, "project", project, "s1", 10, 0);
+            assert.equal(hits.length, 1, q);
+            assert.ok(hits[0].snippet.includes(want), `${q}: ${hits[0].snippet.slice(0, 200)}`);
+            assert.ok(bytes(hits[0].snippet) <= C.SNIPPET_MAX_BYTES, q);
+          }
+        } finally {
+          closeDb(db);
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
     });
 
     // Moved from tests/store/words.test.mjs
@@ -1724,7 +1870,7 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
     describe("PRD-v2 section 8 / ctx_index ported from v1", () => {
       // W1-core PORT of tests/stale-detection.test.ts, tests/core/echo-commands.test.ts, tests/executor/win-sandbox-782-788.test.ts (#788)
       // to the v2 tool handlers. v2 has no search-time stale check (ADR-0016: one path, no fallback); a changed file is
-      // refreshed by ctx_index(path) again; the store only appends, so the old text stays.
+      // refreshed by ctx_index(path) again, which replaces that path's old text (D-1595-REINDEX-SUPERSEDE-1).
 
 
 
@@ -1741,7 +1887,14 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
       }
       const search = (ctx, q) => ctxSearch.handler({ queries: [q] }, ctx);
 
-      test("[W1-core] stale-detection: re-indexing a changed file adds the new text (old text kept, new token found)", async () => {
+      // #1595 D-1595-REINDEX-SUPERSEDE-1: a path or a URL names one document, so indexing it again makes the new text
+      // the text: the earlier sources of that path go once the new one has landed, and an unchanged file is not stored twice.
+      // A content label may hold several texts on purpose and keeps every one (D-V1DIFF-REINDEX-1, #1489).
+      const pathSources = (ctx, label) => {
+        const raw = new DatabaseSync(ctx.project.dbPath);
+        try { return raw.prepare("SELECT id, session_id AS session FROM sources WHERE label = ? ORDER BY id").all(label).map((r) => ({ ...r })); } finally { raw.close(); }
+      };
+      test("[W1-core] [#1595] D-1595-REINDEX-SUPERSEDE-1: re-indexing a changed file replaces its old text; the new token is found", async () => {
         const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-stale-")));
         try {
           const ctx = ctxFor(root);
@@ -1749,10 +1902,41 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
           await ctxIndex.handler({ path: "a.md" }, ctx);
           assert.ok((await search(ctx, "alphaoldtoken")).text.includes("alphaoldtoken here"));
           writeFileSync(join(root, "a.md"), "# T\n\nbetanewtoken here\n");
-          assert.equal((await ctxIndex.handler({ path: "a.md" }, ctx)).isError, false);
+          const again = await ctxIndex.handler({ path: "a.md" }, ctx);
+          assert.equal(again.isError, false);
+          assert.ok(again.text.startsWith("Indexed 1 source(s), 1 chunk(s) from s2. Label: a.md"), again.text);
           assert.ok((await search(ctx, "betanewtoken")).text.includes("betanewtoken here"));
-          // v2 is append-only (no data loss): the earlier text stays searchable. v1 deleted it (D-M7-CLN-3).
-          assert.ok((await search(ctx, "alphaoldtoken")).text.includes("alphaoldtoken here"));
+          const old = await ctxSearch.handler({ queries: ["alphaoldtoken"], source: "a.md" }, ctx);
+          assert.equal(old.text.includes("alphaoldtoken here"), false, "the old text no longer answers for a.md: " + old.text);
+          assert.deepEqual(pathSources(ctx, "a.md").map((r) => r.id), [2], "one source for the path");
+          const same = await ctxIndex.handler({ path: "a.md" }, ctx);
+          assert.ok(same.text.startsWith("Indexed 1 source(s), 1 chunk(s) from s2. Label: a.md"), same.text);
+          assert.ok(same.text.includes("Unchanged since s2"), same.text);
+          assert.deepEqual(pathSources(ctx, "a.md").map((r) => r.id), [2], "an unchanged file is stored once");
+          const other = { ...ctx, sessionId: "s2" };
+          await ctxIndex.handler({ path: "a.md" }, other);
+          assert.deepEqual(pathSources(ctx, "a.md").map((r) => r.session), ["s2"], "another session gets its own copy; the earlier one goes");
+          assert.ok((await search(other, "betanewtoken")).text.includes("betanewtoken here"));
+          mkdirSync(join(root, "docs"));
+          writeFileSync(join(root, "docs", "x.md"), "# X\n\nfolderoldword\n");
+          writeFileSync(join(root, "docs", "y.md"), "# Y\n\nfolderkeptword\n");
+          await ctxIndex.handler({ path: "docs" }, ctx);
+          writeFileSync(join(root, "docs", "x.md"), "# X\n\nfoldernewword\n");
+          await ctxIndex.handler({ path: "docs" }, ctx);
+          assert.equal(pathSources(ctx, "docs/x.md").length, 1);
+          assert.equal(pathSources(ctx, "docs/y.md").length, 1);
+          assert.equal((await search(ctx, "folderoldword")).text.includes("folderoldword"), false);
+          assert.ok((await search(ctx, "foldernewword")).text.includes("foldernewword"));
+          assert.ok((await search(ctx, "folderkeptword")).text.includes("folderkeptword"));
+          await ctxIndex.handler({ content: "contentfirstword", source: "notes" }, ctx);
+          await ctxIndex.handler({ content: "contentsecondword", source: "notes" }, ctx);
+          await ctxIndex.handler({ content: "contentsecondword", source: "notes" }, ctx);
+          assert.equal(pathSources(ctx, "notes").length, 3, "a content label keeps every text");
+          writeFileSync(join(root, "b.md"), "# B\n\nnamedfirstword\n");
+          writeFileSync(join(root, "c.md"), "# C\n\nnamedsecondword\n");
+          await ctxIndex.handler({ path: "b.md", source: "named" }, ctx);
+          await ctxIndex.handler({ path: "c.md", source: "named" }, ctx);
+          assert.equal(pathSources(ctx, "named").length, 2, "two files under one given label are two documents");
         } finally { rmSync(root, { recursive: true, force: true }); }
       });
 
@@ -1805,6 +1989,23 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
           const out = await ctxSearch.handler({ queries: ["foldzedtoken"], source: "docs\\deep\\a.md" }, ctx);
           assert.ok(out.text.includes("docs/deep/a.md #0"), out.text);
           assert.equal(out.text.includes("\\"), false, out.text);
+        } finally { rmSync(root, { recursive: true, force: true }); }
+      });
+
+      // #1442: ctx_index path= with source stores the file under that label, like content= does (v1 parity:
+      // `source ?? resolvedPath`). A later ctx_search source:<label> finds it; the reply still names the file.
+      test("#1442: ctx_index path= with source stores under the source label; ctx_search source finds it", async () => {
+        const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-plabel-src-")));
+        try {
+          const ctx = ctxFor(root);
+          mkdirSync(join(root, "docs"));
+          writeFileSync(join(root, "docs", "topic.md"), "# Topic\n\nquillzedtoken is the deploy note\n");
+          const ix = await ctxIndex.handler({ path: "docs/topic.md", source: "notes:topic" }, ctx);
+          assert.equal(ix.isError, false, ix.text);
+          assert.ok(ix.text.includes("Label: notes:topic"), ix.text);
+          assert.ok(ix.text.includes("docs/topic.md"), "the reply names the file: " + ix.text);
+          const out = await ctxSearch.handler({ queries: ["quillzedtoken"], source: "notes:topic" }, ctx);
+          assert.ok(out.text.includes("notes:topic #0") && out.text.includes("quillzedtoken is the deploy note"), out.text);
         } finally { rmSync(root, { recursive: true, force: true }); }
       });
 
@@ -1891,13 +2092,6 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
 
 
 
-      function ctxFor(root) {
-        return {
-          project: { projectKey: "1".repeat(16), projectDir: join(root, "projects", "1".repeat(16)), dbPath: join(root, "projects", "1".repeat(16), "context.db"), worktree: root, containmentRoot: root, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR" },
-          sessionId: "s1", turn: 1, signal: new AbortController().signal,
-        };
-      }
-
       test("ctx_search is readOnly:true", () => {
         assert.equal(ctxSearch.name, "ctx_search");
         assert.equal(ctxSearch.readOnly, true);
@@ -1919,6 +2113,114 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
           const out = await ctxSearch.handler({ queries: ["zzznomatchzzz"] }, ctxFor(root));
           assert.equal(out.isError, false);
           assert.ok(/No hits in scope/.test(out.text));
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
+      // #1390: an explicit source that names no stored source is a different case from zero hits in a real source
+      // set. The reply keeps the zero-hit line, says the source is not stored, and names the fix (the stored
+      // sources, or how to store one). isError:true for this case only; zero hits in a real source stay isError:false.
+      test("ctxSearch with a source that names no stored source says so and lists the stored sources (#1390)", async () => {
+        const root = mkdtempSync(join(tmpdir(), "cm-se-1390-"));
+        try {
+          const ctx = ctxFor(root);
+          const missing = "https://example.invalid/missing";
+          // Empty store: the reply says the source is not stored and how to store one.
+          const empty = await ctxSearch.handler({ queries: ["alpha-token"], source: missing }, ctx);
+          const el = empty.text.split("\n");
+          assert.equal(empty.isError, true, empty.text);
+          assert.equal(el[0], 'No hits in scope "worktree" across 0 source(s).', empty.text);
+          assert.equal(el[1], 'Source "https://example.invalid/missing" is not a stored source in scope "worktree".', empty.text);
+          assert.ok(empty.text.includes("ctx_index"), empty.text);
+          // Another source is stored: the reply names it, so a typo and an empty store read differently.
+          assert.equal((await ctxIndex.handler({ content: "alpha-token lives here", source: "notes-real" }, ctx)).isError, false);
+          const other = await ctxSearch.handler({ queries: ["alpha-token"], source: missing }, ctx);
+          const ol = other.text.split("\n");
+          assert.equal(other.isError, true, other.text);
+          assert.equal(ol[1], 'Source "https://example.invalid/missing" is not a stored source in scope "worktree".', other.text);
+          assert.ok(other.text.includes("notes-real"), other.text);
+          assert.notEqual(other.text, empty.text);
+          // The same answer with scope "session", sort "timeline" and empty queries.
+          for (const extra of [{ scope: "session" }, { sort: "timeline" }, { queries: [] }]) {
+            const out = await ctxSearch.handler({ queries: ["alpha-token"], source: missing, ...extra }, ctx);
+            assert.equal(out.isError, true, JSON.stringify(extra) + "\n" + out.text);
+            assert.ok(out.text.includes('Source "https://example.invalid/missing" is not a stored source in scope "' + (extra.scope ?? "worktree") + '".'), JSON.stringify(extra) + "\n" + out.text);
+          }
+          // Zero hits in a stored source stays a clean empty result.
+          const real = await ctxSearch.handler({ queries: ["zzznomatchzzz"], source: "notes-real" }, ctx);
+          assert.equal(real.isError, false, real.text);
+          assert.ok(!real.text.includes("is not a stored source"), real.text);
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
+      test("ctxSearch with a source stored only in another worktree names the scope that holds it (#1390)", async () => {
+        const root = mkdtempSync(join(tmpdir(), "cm-se-1390b-"));
+        try {
+          const ctx = ctxFor(root);
+          const elsewhere = { ...ctx, project: { ...ctx.project, worktree: join(root, "other-wt") } };
+          assert.equal((await ctxIndex.handler({ content: "alpha-token lives there", source: "notes-other" }, elsewhere)).isError, false);
+          const out = await ctxSearch.handler({ queries: ["alpha-token"], source: "notes-other" }, ctx);
+          assert.ok(out.text.includes('ctx_search({queries:["alpha-token"], scope:"project", source:"notes-other"})'), out.text);
+          // Scope "project" holds it: the call the reply names finds the hit.
+          const proj = await ctxSearch.handler({ queries: ["alpha-token"], scope: "project", source: "notes-other" }, ctx);
+          assert.equal(proj.isError, false, proj.text);
+          assert.ok(proj.text.includes("alpha-token"), proj.text);
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
+      // #1390 follow-up (tester, 2.2.1: "with an unknown explicit source and a nonzero offset ctx_search still returns
+      // isError false and the zero-hit pagination line ... without the unknown-source diagnostic"): `offset` never hides
+      // the unknown-source or other-scope answer; a stored source past its last hit keeps the paging line.
+      test("ctxSearch with offset>0 and a source that names no stored source still says so (#1390)", async () => {
+        const root = mkdtempSync(join(tmpdir(), "cm-se-1390c-"));
+        try {
+          const ctx = ctxFor(root);
+          const unknown = await ctxSearch.handler({ queries: ["alpha-token"], source: "nope", offset: 5 }, ctx);
+          assert.equal(unknown.isError, true, unknown.text);
+          assert.ok(unknown.text.includes('Source "nope" is not a stored source in scope "worktree".'), unknown.text);
+          // A source stored by another session of this worktree: scope "session" with offset names the worktree scope.
+          const other = { ...ctx, sessionId: "s-other" };
+          assert.equal((await ctxIndex.handler({ content: "alpha-token lives in the other session", source: "notes-wt" }, other)).isError, false);
+          const wider = await ctxSearch.handler({ queries: ["alpha-token"], scope: "session", source: "notes-wt", offset: 5 }, ctx);
+          assert.equal(wider.isError, false, wider.text);
+          assert.ok(wider.text.includes('Source "notes-wt" is stored in scope "worktree"'), wider.text);
+          // A stored source past its last hit keeps the paging line, byte for byte.
+          const past = await ctxSearch.handler({ queries: ["alpha-token"], source: "notes-wt", offset: 5 }, ctx);
+          assert.equal(past.isError, false, past.text);
+          assert.equal(past.text, 'No more hits past offset 5 in scope "worktree" across 1 source(s).');
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
+      // #1390 follow-up (tester, 2.2.1: "ambiguous diagnostics involving label/handle and suffix-alias collisions across
+      // scopes"): a source value names the stored source inside the asked scope first (label, then handle, then the
+      // "#" suffix form); a match in another scope never hides the one in this scope.
+      test("ctxSearch resolves a label, handle or suffix alias inside the asked scope first (#1390)", async () => {
+        const root = mkdtempSync(join(tmpdir(), "cm-se-1390d-"));
+        try {
+          const a = ctxFor(root);
+          const b = { ...a, sessionId: "s-other" };
+          // Handle s1 belongs to session A; session B stores the label "s1".
+          const first = await ctxIndex.handler({ content: "HANDLETOKEN session a owns handle one", source: "alpha" }, a);
+          assert.equal(first.text.split(" from ")[1].split(".")[0], "s1", first.text);
+          assert.equal((await ctxIndex.handler({ content: "LABELTOKEN session b label s1", source: "s1" }, b)).isError, false);
+          const byHandle = await ctxSearch.handler({ queries: ["HANDLETOKEN"], scope: "session", source: "s1" }, a);
+          assert.equal(byHandle.isError, false, byHandle.text);
+          assert.ok(byHandle.text.includes("HANDLETOKEN session a owns handle one"), byHandle.text);
+          assert.equal(byHandle.text.includes("is stored in scope"), false, byHandle.text);
+          // Suffix alias: doc#a in session A, doc#b (newer) in session B.
+          assert.equal((await ctxIndex.handler({ content: "SUFFIXTOKEN part a of the doc", source: "doc#a" }, a)).isError, false);
+          assert.equal((await ctxIndex.handler({ content: "SUFFIXTOKEN part b of the doc", source: "doc#b" }, b)).isError, false);
+          const bySuffix = await ctxSearch.handler({ queries: ["SUFFIXTOKEN"], scope: "session", source: "doc" }, a);
+          assert.equal(bySuffix.isError, false, bySuffix.text);
+          assert.ok(bySuffix.text.includes("SUFFIXTOKEN part a of the doc"), bySuffix.text);
+          assert.equal(bySuffix.text.includes("is stored in scope"), false, bySuffix.text);
         } finally {
           rmSync(root, { recursive: true, force: true });
         }
@@ -1966,21 +2268,6 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
         return { ...base, project: { ...base.project, worktree, containmentRoot: root }, sessionId };
       }
 
-      // One sources row + one chunk per item, written straight into the project's one context.db.
-      async function seed(ctx, items) {
-        const db = await openDb(ctx.project);
-        try {
-          for (const it of items) {
-            ftsInsert(db, {
-              projectKey: ctx.project.projectKey, sessionId: it.sessionId, worktree: it.worktree, agent: "claude-code",
-              kind: "content", label: it.label, bytes: 0, chunkCount: 1, createdAt: it.createdAt ?? Date.now(),
-            }, [{ ord: 0, text: it.text, bytes: Buffer.byteLength(it.text, "utf8") }]);
-          }
-        } finally {
-          closeDb(db);
-        }
-      }
-
       function hitLabels(text) {
         const out = [];
         for (const line of text.split("\n")) {
@@ -2000,6 +2287,8 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
         const declared = new Set(Object.keys(ctxSearchSchema.shape));
         const root = mkdtempSync(join(tmpdir(), "cm-r6a-"));
         try {
+          // #1390: an unknown source is isError:true, so the source this test names is stored first.
+          assert.equal((await ctxIndex.handler({ content: "x row", source: "s" }, ctxFor(root))).isError, false);
           for (const input of [{ queries: ["x"], scope: "project", source: "s", offset: 0 }, { queries: [], sort: "timeline", after: 0, source: "s" }]) {
             const seen = new Set();
             const out = await ctxSearch.handler(recorder(input, seen), ctxFor(root));
@@ -2029,6 +2318,8 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
         assert.deepEqual(Object.keys(ctxSearchSchema.shape).sort(), Object.keys(valid).sort());
         const root = mkdtempSync(join(tmpdir(), "cm-r6b-"));
         try {
+          // #1390: an unknown source is isError:true, so the source this test names is stored first.
+          assert.equal((await ctxIndex.handler({ content: "x row", source: "note" }, ctxFor(root))).isError, false);
           for (const [key, input] of Object.entries(valid)) {
             assert.equal(ctxSearchSchema.safeParse(input).success, true, key);
             const out = await ctxSearch.handler(input, ctxFor(root));
@@ -2058,31 +2349,6 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
           const out = await ctxSearch.handler({ queries: ["alpha", "beta", "alpha"] }, ctx);
           assert.equal(out.isError, false);
           assert.deepEqual(hitLabels(out.text), ["both"]);
-        } finally {
-          rmSync(root, { recursive: true, force: true });
-        }
-      });
-
-      test("[M2] GP5/fts-highlight-bytecap", async () => {
-        const root = mkdtempSync(join(tmpdir(), "cm-r6d-"));
-        try {
-          const ctx = ctxFor(root);
-          const row = ("needle <b>&</b> 😀 " + "x".repeat(80) + " ").repeat(52000);
-          assert.ok(Buffer.byteLength(row, "utf8") >= 5 * 1024 * 1024);
-          await seed(ctx, [{ sessionId: "s1", worktree: root, label: "big", text: row }]);
-          const t0 = performance.now();
-          const out = await ctxSearch.handler({ queries: ["needle"] }, ctx);
-          const ms = performance.now() - t0;
-          assert.ok(ms < 1000, "ctx_search took " + ms + " ms");
-          assert.equal(out.isError, false);
-          assert.ok(Buffer.byteLength(out.text, "utf8") <= C.OUTPUT_CAP);
-          const line = out.text.split("\n").find((l) => l.startsWith("big #0: "));
-          const snippet = line.slice("big #0: ".length);
-          assert.ok(Buffer.byteLength(snippet, "utf8") <= C.SNIPPET_MAX_BYTES);
-          assert.ok(snippet.includes("needle <b>&</b> 😀"), "D-SEARCH-7: stored text, no entity encoding");
-          assert.ok(row.includes(snippet), "one contiguous slice of the stored row");
-          assert.ok(snippet.isWellFormed());
-          assert.equal(snippet, highlight(row, "needle", C.SNIPPET_MAX_BYTES));
         } finally {
           rmSync(root, { recursive: true, force: true });
         }
@@ -2282,6 +2548,166 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
         }
       });
 
+      // #1489 (@y-chell, #1343 comment): ctx_index appends a new source when a label is indexed again (D-V1DIFF-REINDEX-1),
+      // and each source gets its own handle (D-LABEL-HANDLE-1). A handle names that one source; a label names every
+      // source with it. Two sources share the label "snapshot": s1 holds OLD, s2 holds NEW.
+      async function snapshotPair(root) {
+        const c = ctxFor(root);
+        const a = await ctxIndex.handler({ source: "snapshot", content: "SNAPSHOT phase=OLD" }, c);
+        const b = await ctxIndex.handler({ source: "snapshot", content: "SNAPSHOT phase=NEW" }, c);
+        assert.ok(a.text.startsWith("Indexed 1 source(s), 1 chunk(s) from s1. Label: snapshot"), a.text);
+        assert.ok(b.text.startsWith("Indexed 1 source(s), 1 chunk(s) from s2. Label: snapshot"), b.text);
+        return c;
+      }
+
+      test("#1489 a handle source scopes a ranked search with one query to that one source", async () => {
+        const root = mkdtempSync(join(tmpdir(), "cm-1489a-"));
+        try {
+          const c = await snapshotPair(root);
+          const one = await ctxSearch.handler({ queries: ["SNAPSHOT"], source: "s1" }, c);
+          assert.equal(one.isError, false, one.text);
+          assert.ok(one.text.includes("SNAPSHOT phase=OLD"), "s1 gives its own text: " + one.text);
+          assert.equal(one.text.includes("phase=NEW"), false, "s1 gives no text of s2: " + one.text);
+          const two = await ctxSearch.handler({ queries: ["SNAPSHOT"], source: "s2" }, c);
+          assert.equal(two.isError, false, two.text);
+          assert.ok(two.text.includes("SNAPSHOT phase=NEW"), "s2 gives its own text: " + two.text);
+          assert.equal(two.text.includes("phase=OLD"), false, "s2 gives no text of s1: " + two.text);
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
+      test("#1489 a handle source scopes a ranked search with several queries to that one source", async () => {
+        const root = mkdtempSync(join(tmpdir(), "cm-1489b-"));
+        try {
+          const c = await snapshotPair(root);
+          const out = await ctxSearch.handler({ queries: ["SNAPSHOT", "phase"], source: "s1" }, c);
+          assert.equal(out.isError, false, out.text);
+          assert.ok(out.text.includes("SNAPSHOT phase=OLD"), "s1 gives its own text: " + out.text);
+          assert.equal(out.text.includes("phase=NEW"), false, "no query gives text of s2: " + out.text);
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
+      test("#1489 a label source still gives every source with that label", async () => {
+        const root = mkdtempSync(join(tmpdir(), "cm-1489c-"));
+        try {
+          const c = await snapshotPair(root);
+          const out = await ctxSearch.handler({ queries: ["SNAPSHOT"], source: "snapshot" }, c);
+          assert.equal(out.isError, false, out.text);
+          assert.ok(out.text.includes("SNAPSHOT phase=OLD"), "the label names s1: " + out.text);
+          assert.ok(out.text.includes("SNAPSHOT phase=NEW"), "the label names s2: " + out.text);
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
+      // The search.mjs twin reads one source by its handle (D-CC-POINTER-2); ctx_search with the same handle gives the same source.
+      test("#1489 the search.mjs twin with a handle gives that one source, as ctx_search does", async () => {
+        const root = mkdtempSync(join(tmpdir(), "cm-1489d-"));
+        try {
+          const ws = join(root, "ws");
+          const data = join(root, "data");
+          const bundle = join(root, "bundle");
+          for (const d of [ws, bundle]) mkdirSync(d, { recursive: true });
+          const shim = join(bundle, C.SEARCH_WRAPPER_FILE);
+          writeFileSync(shim, `import ${JSON.stringify(pathToFileURL(resolve(import.meta.dirname, "../src/entries/run.ts")).href)};\n`);
+          const env = { PATH: process.env.PATH, HOME: root, USERPROFILE: root, TMPDIR: tmpdir(), [C.DATA_DIR_ENV]: data };
+          const twin = (handle) => spawnSync(process.execPath, [shim, handle, "SNAPSHOT", ws], { cwd: tmpdir(), encoding: "utf8", env });
+          // The first twin call opens the store of the ws project; the pair is then indexed into that store.
+          assert.equal(twin("s1").status, 0);
+          const projects = join(data, "projects");
+          const key = readdirSync(projects)[0];
+          const base = ctxFor(root);
+          const c = { ...base, project: { ...base.project, projectKey: key, projectDir: join(projects, key), dbPath: join(projects, key, "context.db") } };
+          await ctxIndex.handler({ source: "snapshot", content: "SNAPSHOT phase=OLD" }, c);
+          await ctxIndex.handler({ source: "snapshot", content: "SNAPSHOT phase=NEW" }, c);
+          for (const [handle, own, other] of [["s1", "phase=OLD", "phase=NEW"], ["s2", "phase=NEW", "phase=OLD"]]) {
+            const s = twin(handle);
+            assert.equal(s.status, 0, s.stderr);
+            assert.ok(s.stdout.includes(own), handle + " twin gives its own text: " + s.stdout);
+            assert.equal(s.stdout.includes(other), false, handle + " twin gives no other text: " + s.stdout);
+            const m = await ctxSearch.handler({ queries: ["SNAPSHOT"], source: handle }, c);
+            assert.ok(m.text.includes(own), handle + " ctx_search gives its own text: " + m.text);
+            assert.equal(m.text.includes(other), false, handle + " ctx_search gives the same source as the twin: " + m.text);
+          }
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
+      // #1493 (@y-chell, follow-up of #1489): every ctx_search path takes a handle as that one source, as the ranked path does
+      // (D-HANDLE-SCOPE-1). Two sources share the label "rows": s1 holds 30 rows of v=oldval, s2 holds 30 rows of v=newval.
+      async function rowsPair(root) {
+        const c = ctxFor(root);
+        const rows = (v) => JSON.stringify(Array.from({ length: 30 }, (_, i) => ({ id: i, v })));
+        const a = await ctxIndex.handler({ source: "rows", content: rows("oldval") }, c);
+        const b = await ctxIndex.handler({ source: "rows", content: rows("newval") }, c);
+        assert.ok(a.text.includes("from s1. Label: rows"), a.text);
+        assert.ok(b.text.includes("from s2. Label: rows"), b.text);
+        return c;
+      }
+
+      test("#1493 a handle source gives the JSON rows of that one source", async () => {
+        const root = mkdtempSync(join(tmpdir(), "cm-1493a-"));
+        try {
+          const c = await rowsPair(root);
+          for (const [handle, own, other] of [["s1", "oldval", "newval"], ["s2", "newval", "oldval"]]) {
+            const out = await ctxSearch.handler({ queries: ["v"], source: handle }, c);
+            assert.equal(out.isError, false, out.text);
+            assert.ok(out.text.includes(own), handle + " gives its own rows: " + out.text);
+            assert.equal(out.text.includes(other), false, handle + " gives no row of the other source: " + out.text);
+          }
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
+      test("#1493 a handle source lists only that one source in a timeline", async () => {
+        const root = mkdtempSync(join(tmpdir(), "cm-1493b-"));
+        try {
+          const c = await snapshotPair(root);
+          for (const [handle, own, other] of [["s1", "phase=OLD", "phase=NEW"], ["s2", "phase=NEW", "phase=OLD"]]) {
+            const out = await ctxSearch.handler({ queries: [], source: handle, sort: "timeline" }, c);
+            assert.equal(out.isError, false, out.text);
+            assert.ok(out.text.includes(own), handle + " lists its own text: " + out.text);
+            assert.equal(out.text.includes(other), false, handle + " lists no text of the other source: " + out.text);
+          }
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
+      test("#1493 a handle source lists only that one source when one query has no hit", async () => {
+        const root = mkdtempSync(join(tmpdir(), "cm-1493c-"));
+        try {
+          const c = await snapshotPair(root);
+          for (const queries of [["SNAPSHOT", "zzzabsentword"], ["zzzabsentword"]]) {
+            const out = await ctxSearch.handler({ queries, source: "s1" }, c);
+            assert.equal(out.isError, false, out.text);
+            assert.equal(out.text.includes("phase=NEW"), false, JSON.stringify(queries) + ": s1 lists no text of s2: " + out.text);
+          }
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
+      test("#1493 a label source still gives every source with that label on the JSON rows and timeline paths", async () => {
+        const root = mkdtempSync(join(tmpdir(), "cm-1493d-"));
+        try {
+          const c = await rowsPair(root);
+          const json = await ctxSearch.handler({ queries: ["v"], source: "rows" }, c);
+          assert.equal(json.isError, false, json.text);
+          assert.ok(json.text.includes("newval"), "the label gives the rows of its newest source: " + json.text);
+          const snap = await snapshotPair(join(root, "snap"));
+          const tl = await ctxSearch.handler({ queries: [], source: "snapshot", sort: "timeline" }, snap);
+          assert.ok(tl.text.includes("phase=OLD") && tl.text.includes("phase=NEW"), "the label lists every source: " + tl.text);
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
 
       // D-M2-JSON-3: a source holding a JSON array of objects answers with whole rows ranked by BM25 over the row
       // text (keys and values), not with 48-byte line snippets.
@@ -2317,9 +2743,10 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
         }
       });
 
-      // H9 (OPEN-ITEMS): the replace handle line names the source and the command as the query. When no query word
-      // is in the output, a source query lists that source's chunks by position instead of "No hits".
-      test("H9: a source query whose words match nothing lists that source's chunks, first by position", async () => {
+      // H9 (OPEN-ITEMS), D-1372-ORDERED-READ-1 (#1372): the replace handle line names the source and the command (or the
+      // MCP tool name) as the query. When no query word is in the output, the source is read in order: one head line,
+      // then the stored text from byte 0, not a listing of 5 short chunks.
+      test("H9: a source query whose words match nothing reads that source in order from its first byte", async () => {
         const root = mkdtempSync(join(tmpdir(), "cm-h9-"));
         try {
           const content = Array.from({ length: 30 }, (_, i) => "## part " + i + "\n\nalpha beta gamma " + i).join("\n\n");
@@ -2328,16 +2755,92 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
           const r = await ctxSearch.handler({ queries: ["cat big.log"], source: "big-out" }, ctxFor(root));
           assert.equal(r.isError, false, r.text);
           const lines = r.text.split("\n");
-          assert.equal(lines[0], 'Query "cat big.log":', r.text.slice(0, 300));
-          assert.ok(lines[1].startsWith("big-out #0: "), r.text.slice(0, 300));
-          assert.ok(r.text.includes("big-out #1: "), r.text.slice(0, 300));
-          assert.ok(!r.text.includes("other #"), r.text);
+          assert.equal(lines[1], "## part 0", "the text starts right after one head line: " + r.text.slice(0, 300));
+          assert.ok(r.text.includes("alpha beta gamma 29"), "a small source comes back whole in one reply: " + r.text.slice(-300));
+          assert.ok(!r.text.includes("big-out #"), "an ordered read, not a listing of chunks: " + r.text.slice(0, 300));
+          assert.ok(!r.text.includes("More: "), "nothing is left behind a More: line: " + r.text.slice(-300));
+          assert.ok(!r.text.includes("cat big log other words"), r.text);
           // Words that do match keep the BM25 path.
           const hit = await ctxSearch.handler({ queries: ["gamma 17"], source: "big-out" }, ctxFor(root));
           assert.ok(hit.text.includes("alpha beta gamma 17"), hit.text.slice(0, 300));
           // No source: a query with no match is still zero hits.
           const none = await ctxSearch.handler({ queries: ["zzqq nothing"] }, ctxFor(root));
           assert.ok(none.text.startsWith("No hits"), none.text);
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
+      // D-1372-ORDERED-READ-1 (#1372, ADR-0009 §8.1): a source with no query words is read in order, page by page. Each
+      // reply is one head line, then the next stored bytes, then (when bytes are left) one More: line with the byte
+      // offset. The pages put together give back the stored text byte for byte, a one-line stretch too.
+      const ORDERED_LINES = Array.from({ length: 900 }, (_, i) => "ORDLINE " + String(i).padStart(4, "0") + " status=" + (i % 3 ? "open" : "closed") + " owner=team-" + (i % 7)).join("\n");
+      const ORDERED_ONE_LINE = Array.from({ length: 2400 }, (_, i) => "w" + i).join(" ");
+      const ORDERED_TEXT = ORDERED_LINES + "\n" + ORDERED_ONE_LINE;
+      // A paging line names the call to run next: its arguments as an object (keys unquoted, values JSON).
+      const callArgs = (line) => {
+        let s = line.slice(line.indexOf("({") + 1, line.lastIndexOf("})") + 1);
+        for (const k of ["queries", "scope", "source", "offset"]) s = s.split("{" + k + ":").join('{"' + k + '":').split(", " + k + ":").join(', "' + k + '":');
+        return JSON.parse(s);
+      };
+      // The text of one ordered page: the reply minus its head line and its More: line.
+      const pageText = (reply) => {
+        const body = reply.slice(reply.indexOf("\n") + 1);
+        const at = body.lastIndexOf("\nMore: ");
+        return at < 0 ? body : body.slice(0, at);
+      };
+
+      test("D-1372-ORDERED-READ-1 (#1372): a source with no query words reads back byte for byte, in full pages", async () => {
+        const root = mkdtempSync(join(tmpdir(), "cm-ord-"));
+        try {
+          const c = ctxFor(root);
+          await ctxIndex.handler({ content: ORDERED_TEXT, source: "ordered-log" }, c);
+          const S = Buffer.byteLength(ORDERED_TEXT);
+          let args = { queries: [""], source: "ordered-log" };
+          let got = "";
+          let calls = 0;
+          const sizes = [];
+          while (args !== null && calls < 50) {
+            const r = await ctxSearch.handler(args, c);
+            calls++;
+            assert.equal(r.isError, false, r.text.slice(0, 300));
+            assert.ok(Buffer.byteLength(r.text) <= C.OUTPUT_CAP, "a page fits OUTPUT_CAP: " + Buffer.byteLength(r.text));
+            const page = pageText(r.text);
+            sizes.push(Buffer.byteLength(page));
+            got += page;
+            const more = r.text.split("\n").find((l) => l.startsWith("More: "));
+            args = more === undefined ? null : callArgs(more);
+            if (args !== null) assert.equal(args.offset, Buffer.byteLength(got), "the More: offset is the byte offset of the next page: " + more);
+          }
+          assert.equal(got, ORDERED_TEXT, "the pages put together are the stored text, byte for byte");
+          for (const n of sizes.slice(0, -1)) assert.ok(n >= C.OUTPUT_CAP - 1024, "every page but the last is full: " + sizes.join(", "));
+          assert.ok(calls <= Math.ceil(S / (C.OUTPUT_CAP - 1024)), calls + " calls for " + S + " B: " + sizes.join(", "));
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
+      // D-1372-ORDERED-READ-1: a query with words that match stays the ranked reply, byte for byte as on main 47b03fcc
+      // (golden: byte size and sha256 of the reply text, page 1, page 2 and a two-query call with no source).
+      test("D-1372-ORDERED-READ-1: a ranked query reply is unchanged byte for byte", async () => {
+        const root = mkdtempSync(join(tmpdir(), "cm-ord-q-"));
+        try {
+          const { createHash } = await import("node:crypto");
+          const sha = (t) => createHash("sha256").update(t).digest("hex");
+          const c = ctxFor(root);
+          await ctxIndex.handler({ content: ORDERED_LINES + "\n" + Array.from({ length: 700 }, (_, i) => "w" + i).join(" "), source: "ordered-log" }, c);
+          const golden = [
+            [{ queries: ["ORDLINE 0417 closed"], source: "ordered-log" }, 2527, "a39e8368b94e984731ea3a6e7eaeb6ca3e71ab26df9d8af5bf5018d0164ea7be"],
+            // #1596 D-1596-TOKEN-CUT-1: the chunks cut inside a word carry that word in their title, so two equal hits of
+            // page 2 (#1 and #5) swap places; same hits, same 4096 B.
+            [{ queries: ["ORDLINE 0417 closed"], source: "ordered-log", offset: 3 }, 4096, "c79d3bf76deacd7200b0b615207c2df4cdde2f13b31a85b0754f8dbf4cb3a294"],
+            [{ queries: ["ORDLINE 0417 closed", "w650"] }, 2980, "9dcef037516b4b262a491051f256bf375113eb0342a6f278218357e6e7b69833"],
+          ];
+          for (const [args, size, hash] of golden) {
+            const r = await ctxSearch.handler(args, c);
+            assert.equal(r.text.split("\n")[0], 'Query "ORDLINE 0417 closed":', r.text.slice(0, 200));
+            assert.deepEqual([Buffer.byteLength(r.text), sha(r.text)], [size, hash], JSON.stringify(args) + "\n" + r.text.slice(0, 400));
+          }
         } finally {
           rmSync(root, { recursive: true, force: true });
         }
@@ -2795,9 +3298,9 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
 
   // Moved from tests/e2e/fetch-index-search-parity.test.mjs
   // Serial inside the concurrent stage: the summary tests read the Map the per-host tests fill, in order.
-  describe("PRD-v2 section 8 / fetch, index, search parity on 10 hosts", { concurrency: 1 }, () => {
+  describe("PRD-v2 section 8 / fetch, index, search parity on 11 hosts", { concurrency: 1 }, () => {
     // Owner scenario (Pi session 2026-10-30): "Fetch the React useEffect docs, index them, and find the cleanup pattern
-    // with code examples." For all 10 hosts: ctx_index {url} then ctx_search {queries}, each the way the host runs it.
+    // with code examples." For all 11 hosts: ctx_index {url} then ctx_search {queries}, each the way the host runs it.
     //   MCP hosts (claude-code, codex, gemini, qwen, copilot-cli, vscode, kiro, zcode): the built server.mjs --agent <host>
     //     over stdio JSON-RPC (vscode also gets --workspace-folder, as setup writes it).
     //   pi: src/entries/pi.ts in process, with the documented ctx object ({cwd, sessionManager}) from before_agent_start.
@@ -2825,7 +3328,7 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
     const QUERY = "useEffect cleanup function return pattern";
     const OUTPUT_CAP = 16384; // src/core/contracts/constants.ts OUTPUT_CAP: the one bound for every reply
     const MCP_HOSTS = ["claude-code", "codex", "gemini", "qwen", "copilot-cli", "vscode", "kiro", "zcode"];
-    const ALL_HOSTS = [...MCP_HOSTS, "pi", "opencode"];
+    const ALL_HOSTS = [...MCP_HOSTS, "pi", "opencode", "omp"]; // ADR-0026: omp runs the Pi factory with its own id
 
     let root, pkg, srv, url, probeUrl;
     const results = new Map(); // host -> { indexText, searchText }
@@ -2905,12 +3408,12 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
     }
 
     /** The pi extension, driven as Pi drives it: before_agent_start with ctx, then tool.execute. */
-    async function piRun(proj, calls) {
-      const { default: piExtension } = await import("../src/entries/pi.ts");
+    async function piRun(proj, calls, host = "pi") {
+      const { hostExtension } = await import("../src/entries/pi.ts");
       const handlers = new Map();
       const tools = new Map();
-      piExtension({ on: (n, f) => handlers.set(n, f), registerTool: (t) => tools.set(t.name, t) });
-      const ctx = { cwd: proj, sessionManager: { getSessionId: () => "parity-pi" } };
+      hostExtension({ on: (n, f) => handlers.set(n, f), registerTool: (t) => tools.set(t.name, t) }, host);
+      const ctx = { cwd: proj, sessionManager: { getSessionId: () => "parity-" + host } };
       await handlers.get("before_agent_start")({ systemPrompt: "" }, ctx);
       const out = [];
       for (const [name, a] of calls) {
@@ -2944,7 +3447,7 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
       const proj = gitRepo(join(root, "proj-" + tag));
       if (mcp) return mcpRun(host, home, proj, calls);
       process.env.HOME = home; process.env.USERPROFILE = home; process.env.PARITY_HOST = HOST;
-      return host === "pi" ? piRun(proj, calls) : opencodeRun(proj, calls);
+      return host === "opencode" ? opencodeRun(proj, calls) : piRun(proj, calls, host); // pi and omp share the factory
     }
 
     const chunksOf = (t) => Number(/(\d+) chunk\(s\)/.exec(t)?.[1]);
@@ -2978,7 +3481,7 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
       assert.equal(out[1].text, results.get("claude-code").searchText);
     });
 
-    test("[parity] all 10 hosts: same chunk count, same hit list, same reply bytes, reply under OUTPUT_CAP", () => {
+    test("[parity] all 11 hosts: same chunk count, same hit list, same reply bytes, reply under OUTPUT_CAP", () => {
       assert.equal(results.size, ALL_HOSTS.length, "every host ran: " + [...results.keys()].join(","));
       const ref = results.get("claude-code");
       const table = ALL_HOSTS.map((h) => `${h}: chunks=${chunksOf(results.get(h).indexText)} bytes=${bytes(results.get(h).searchText)} hits=${hitIds(results.get(h).searchText).length}`);
@@ -3032,6 +3535,193 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
     });
   });
 });
+
+// ctx_search helpers of stage 1, shared with the timed block below.
+function ctxFor(root) {
+  return {
+    project: { projectKey: "1".repeat(16), projectDir: join(root, "projects", "1".repeat(16)), dbPath: join(root, "projects", "1".repeat(16), "context.db"), worktree: root, containmentRoot: root, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR" },
+    sessionId: "s1", turn: 1, signal: new AbortController().signal,
+  };
+}
+
+// One sources row + one chunk per item, written straight into the project's one context.db.
+async function seed(ctx, items) {
+  const db = await openDb(ctx.project);
+  try {
+    for (const it of items) {
+      ftsInsert(db, {
+        projectKey: ctx.project.projectKey, sessionId: it.sessionId, worktree: it.worktree, agent: "claude-code",
+        kind: "content", label: it.label, bytes: 0, chunkCount: 1, createdAt: it.createdAt ?? Date.now(),
+      }, [{ ord: 0, text: it.text, bytes: Buffer.byteLength(it.text, "utf8") }]);
+    }
+  } finally {
+    closeDb(db);
+  }
+}
+
+// D-CI-TIMING-SERIAL-1: timed ctx_search calls run here, after stage 1 and alone. With CONC=true the stage 1 blocks run their
+// sync work inside the awaits of a ctx_search call, and the call's timer counts that work: the fts-highlight-bytecap call took
+// 260-550 ms there and 32-43 ms alone (local, macOS), and 1016.7, 1011.7 and 1699.4 ms on macOS CI against 1000. win32 runs
+// stage 1 in order (CONC=1) and was never red.
+describe("PRD-v2 section 8 / ctx_search timed calls (serial)", () => {
+  test("[M2] GP5/fts-highlight-bytecap", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-r6d-"));
+    try {
+      const ctx = ctxFor(root);
+      const row = ("needle <b>&</b> 😀 " + "x".repeat(80) + " ").repeat(52000);
+      assert.ok(Buffer.byteLength(row, "utf8") >= 5 * 1024 * 1024);
+      await seed(ctx, [{ sessionId: "s1", worktree: root, label: "big", text: row }]);
+      // The lowest of 3 calls on the same store (a GC pass on the 5 MB row lands on one call); the asserts read the first reply.
+      const { ms, value: out } = await quietMs(() => ctxSearch.handler({ queries: ["needle"] }, ctx));
+      assert.ok(ms < 1000, "ctx_search took " + ms + " ms");
+      assert.equal(out.isError, false);
+      assert.ok(Buffer.byteLength(out.text, "utf8") <= C.OUTPUT_CAP);
+      const line = out.text.split("\n").find((l) => l.startsWith("big #0: "));
+      const snippet = line.slice("big #0: ".length);
+      assert.ok(Buffer.byteLength(snippet, "utf8") <= C.SNIPPET_MAX_BYTES);
+      assert.ok(snippet.includes("needle <b>&</b> 😀"), "D-SEARCH-7: stored text, no entity encoding");
+      assert.ok(row.includes(snippet), "one contiguous slice of the stored row");
+      assert.ok(snippet.isWellFormed());
+      assert.equal(snippet, highlight(row, "needle", C.SNIPPET_MAX_BYTES));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // The 3 CI reds of the test above (macOS node 26: 1016.7, 1011.7 and 1699.4 ms; ctx_search on this row 22.7-23.4 ms
+  // on 4 builds) were sibling blocks of this file: with CONC=true their sync work ran inside the awaits of
+  // ctxSearch.handler (openDb, the journal write), and the timer counted it. Windows (CONC=1) was never red. The test now
+  // runs in this serial block; for a burst that is left (GC, the runner), seam: the time measure (tests/_lib/timing.mjs
+  // quietMs), with an async call of a known cost (2 ms after one await) and a burst of 60 ms inside the await of one of
+  // the first 3 calls, against a 50 ms bound (the same shape as 1000 ms against 1.7 s).
+  test("[M2] GP5/fts-highlight-bytecap measure: sibling work inside one call's await does not decide the bound", async () => {
+    for (let at = 0; at < 3; at++) {
+      let k = 0;
+      const { ms } = await quietMs(async () => {
+        const i = k++;
+        await new Promise((r) => setImmediate(r));
+        spin(2 + (i === at ? 60 : 0));
+      });
+      assert.ok(ms < 50, `sibling burst in call ${at}: ${ms.toFixed(1)} ms`);
+    }
+  });
+
+  // #1572: a ctx_search with `source` read the chosen source's chunks by `WHERE source_id = ?`, and chunks.source_id is
+  // UNINDEXED in FTS5, so the read walked every chunk of the store: a 17 B source took 39 ms -> 403 ms next to 345,000
+  // other chunks (the ordered read and selectChunks did the same). D-1572-CHUNK-SPAN-1: the source row keeps the rowid
+  // span of its chunks. Here the cost of each read with 91,000 chunks of other sources around the target must stay
+  // about what it was with 1,000 (below half of one full chunk scan above it), and every reply keeps its bytes: as
+  // before the other chunks, when another source's chunks sit inside the span, for a label indexed twice, and after a
+  // delete (the read falls back to the source id).
+  test("[#1572] a source-filtered ctx_search, the ordered read and selectChunks read only that source's chunks; every reply keeps its bytes", { timeout: 120000 }, async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-1572-")));
+    try {
+      const ctx = ctxFor(root);
+      const rowsJson = JSON.stringify(Array.from({ length: 40 }, (_, i) => ({ service: "svc" + i, replicas: i % 4, region: i % 2 ? "eu" : "us" })));
+      const db = await openDb(ctx.project);
+      const noise = (n) => {
+        const sid = Number(db.raw.prepare("INSERT INTO sources(session_id, worktree, agent, kind, label, bytes_total, chunk_count, created_ts, created_at, accessed_ts) VALUES ('s1', ?, 'claude-code', 'content', 'noise', 0, ?, 1, '1970-01-01T00:00:00Z', 1) RETURNING id").get(root, n).id);
+        db.raw.exec("BEGIN");
+        const ins = db.raw.prepare("INSERT INTO chunks(source_id, session_id, worktree, agent, ord, body, title) VALUES (?, 's1', ?, 'claude-code', ?, ?, '')");
+        for (let i = 0; i < n; i++) ins.run(sid, root, i, "noise row " + i + " lorem ipsum dolor " + (i % 991));
+        db.raw.exec("COMMIT");
+      };
+      try {
+        noise(1000);
+        assert.equal((await ctxIndex.handler({ content: "zxq74182 = 866525", source: "target" }, ctx)).isError, false);
+        assert.equal((await ctxIndex.handler({ content: rowsJson, source: "rows" }, ctx)).isError, false);
+        assert.equal((await ctxIndex.handler({ content: "# Dup\n\nfirst dupword copy\n", source: "dup" }, ctx)).isError, false);
+        assert.equal((await ctxIndex.handler({ content: "# Dup\n\nsecond dupword copy\n", source: "dup" }, ctx)).isError, false);
+        const tgt = Number(db.raw.prepare("SELECT id FROM sources WHERE label = 'target'").get().id);
+        const calls = {
+          hit: () => ctxSearch.handler({ scope: "session", queries: ["zxq74182"], source: "target" }, ctx),
+          // A word of another small source: no typo step (it reads the store's vocabulary) and a match set of two rows; the
+          // target lacks it, so the target is read in order.
+          ordered: () => ctxSearch.handler({ scope: "session", queries: ["dupword"], source: "target" }, ctx),
+          json: () => ctxSearch.handler({ scope: "session", queries: ["replicas 3 eu"], source: "rows" }, ctx),
+          dup: () => ctxSearch.handler({ scope: "session", queries: ["dupword"], source: "dup" }, ctx),
+          select: () => selectChunks(db, tgt, "zxq74182", 4096),
+        };
+        const replies = async () => {
+          const out = {};
+          for (const [k, fn] of Object.entries(calls)) { const r = await fn(); out[k] = k === "select" ? JSON.stringify(r) : r.text; }
+          return out;
+        };
+        const want = await replies();
+        assert.ok(want.hit.includes("866525"), want.hit);
+        assert.ok(want.ordered.includes("zxq74182 = 866525"), want.ordered);
+        assert.ok(want.json.startsWith("40 objects {"), want.json);
+        assert.ok(want.dup.includes("second dupword"), want.dup);
+        const base = {};
+        for (const [k, fn] of Object.entries(calls)) base[k] = (await quietMs(fn)).ms;
+        noise(90000);
+        assert.deepEqual(await replies(), want, "the chunks of another source change no reply");
+        const scan = (await quietMs(() => db.raw.prepare("SELECT body FROM chunks WHERE source_id = ?").all(tgt))).ms;
+        for (const [k, fn] of Object.entries(calls)) {
+          const ms = (await quietMs(fn)).ms;
+          assert.ok(ms < base[k] + scan / 2, k + ": " + ms.toFixed(2) + " ms with 91,000 other chunks, " + base[k].toFixed(2) + " ms with 1,000; one full chunk scan is " + scan.toFixed(2) + " ms");
+        }
+        // Batches of other sources inside a span: the source id still decides which rows are read.
+        db.raw.exec("UPDATE sources SET chunk_lo = (SELECT min(rowid) FROM chunks), chunk_hi = (SELECT max(rowid) FROM chunks) WHERE label <> 'noise'");
+        assert.deepEqual(await replies(), want, "other chunks inside the span change no reply");
+        // A delete clears the span; the read goes by source id as before.
+        const rows = Number(db.raw.prepare("SELECT id FROM sources WHERE label = 'rows'").get().id);
+        deleteSourceChunks(db.raw, rows);
+        assert.deepEqual({ ...db.raw.prepare("SELECT chunk_lo AS lo, chunk_hi AS hi FROM sources WHERE id = ?").get(rows) }, { lo: null, hi: null });
+        db.raw.exec("UPDATE sources SET chunk_lo = NULL, chunk_hi = NULL");
+        const { json: _gone, ...rest } = await replies();
+        const { json: _was, ...kept } = want;
+        assert.deepEqual(rest, kept, "with no span the read goes by source id and gives the same bytes");
+      } finally {
+        closeDb(db);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+// #1403 (D-1403-PROXY-NOT-TARGET-1) seams for stage 2. withDns maps names to addresses for one call, so a test can give
+// gateway.docker.internal or an internal name a private address with no real DNS. recordingProxy is a local proxy that
+// logs every request and CONNECT it gets: a forward request answers 200 "proxied", a CONNECT answers 403.
+async function withDns(map, fn) {
+  const prev = dns.promises.lookup;
+  dns.promises.lookup = async (name, opts) => {
+    // A function map answers any name (it may throw a DNS error or never settle); an object map answers exact names.
+    const address = typeof map === "function" ? await map(name) : map[name];
+    if (address === undefined) return prev.call(dns.promises, name, opts);
+    const r = { address, family: address.includes(":") ? 6 : 4 };
+    return opts?.all ? [r] : r;
+  };
+  syncBuiltinESMExports();
+  try { return await fn(); } finally {
+    dns.promises.lookup = prev;
+    syncBuiltinESMExports();
+  }
+}
+
+async function recordingProxy(onReq) {
+  const seen = [];
+  const asked = new Map(); // url -> accept-encoding (#1603)
+  let conns = 0;
+  const srv = createServer((req, res) => {
+    seen.push({ method: req.method, url: req.url });
+    asked.set(req.url, req.headers["accept-encoding"]);
+    if (onReq && onReq(req, res)) return;
+    res.writeHead(200, { "content-type": "text/plain" });
+    res.end("proxied");
+  });
+  srv.on("connect", (req, sock) => {
+    seen.push({ method: "CONNECT", url: req.url });
+    sock.end("HTTP/1.1 403 Forbidden\r\n\r\n");
+  });
+  srv.on("connection", () => { conns += 1; });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  return {
+    port: srv.address().port, seen, asked, conns: () => conns,
+    close: () => new Promise((r) => { srv.closeAllConnections(); srv.close(r); }),
+  };
+}
 
 // Stage 2 (serial): these two sections set HTTP_PROXY/NO_PROXY in process.env. A concurrent fetch or child spawn would see them,
 // so they run after stage 1 and one after the other.
@@ -3163,23 +3853,105 @@ describe("PRD-v2 section 8 / ctx_index", () => {
     }
   }
 
-  test("[M2] GP5/http-proxy-honored: ctx_index url goes to the proxy from env, SSRF-checked there (#1039, #476)", async () => {
+  test("[M2] GP5/http-proxy-honored: ctx_index url goes through a private proxy from env; the proxy is not a target (#1039, #476, #1403)", async () => {
     const root = mkdtempSync(join(tmpdir(), "cm-ix7-"));
-    let hits = 0;
-    const proxy = createServer((req, res) => { hits += 1; res.end("x"); });
-    proxy.on("connection", () => { hits += 1; });
-    await new Promise((r) => proxy.listen(0, "127.0.0.1", r));
+    const p = await recordingProxy();
     try {
-      for (const [key, url] of [["HTTP_PROXY", "http://example.com/"], ["https_proxy", "https://example.com/"]]) {
-        const out = await withProxyEnv({ [key]: `http://127.0.0.1:${proxy.address().port}` }, () => ctxIndex.handler({ url }, ctxFor(root)));
-        assert.equal(out.isError, true, key);
-        assert.equal(out.text, "Blocked private address 127.0.0.1. Fix: use a public URL.", key);
-      }
-      assert.equal(hits, 0, "no socket may reach a private proxy");
+      // The Docker sandbox case: the proxy named by env sits on a private address. The target is public.
+      const out = await withProxyEnv({ HTTP_PROXY: `http://127.0.0.1:${p.port}` }, () =>
+        ctxIndex.handler({ url: "http://docs.parity.test/page" }, ctxFor(root)));
+      assert.equal(out.isError, false, out.text);
+      assert.equal(p.seen[0]?.url, "http://docs.parity.test/page", "the proxy got the absolute URL");
+      const tls = await withDns({ "gateway.docker.internal": "127.0.0.1" }, () =>
+        withProxyEnv({ https_proxy: `http://gateway.docker.internal:${p.port}` }, () =>
+          ctxIndex.handler({ url: "https://docs.parity.test/page" }, ctxFor(root))));
+      assert.equal(tls.text, "Fetch failed: 403. Fix: check the URL or proxy.", "the CONNECT reached the proxy");
+      assert.ok(p.seen.some((x) => x.method === "CONNECT" && x.url === "docs.parity.test:443"), JSON.stringify(p.seen));
     } finally {
-      await new Promise((r) => proxy.close(r));
+      await p.close();
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  // #1602 D-1602-FETCH-CHARSET-1: a page in a legacy charset is decoded by the charset it declares (the content-type
+  // parameter, else an HTML <meta charset> or http-equiv in the first 1024 bytes); UTF-8 or no charset stays as before.
+  test("[#1595] D-1595-REINDEX-SUPERSEDE-1: ctx_index url again replaces the page's old text; an unchanged page is stored once", async () => {
+    let body = "urloldword page text";
+    const p = await recordingProxy((req, res) => {
+      if (req.url.endsWith("/page")) { res.writeHead(200, { "content-type": "text/plain; charset=utf-8" }); res.end(body); return true; }
+      return false;
+    });
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-1595-")));
+    try {
+      const ctx = ctxFor(root);
+      const index = () => withProxyEnv({ HTTP_PROXY: `http://127.0.0.1:${p.port}` }, () => ctxIndex.handler({ url: "http://docs.parity.test/page" }, ctx));
+      const count = () => { const raw = new DatabaseSync(ctx.project.dbPath); try { return Number(raw.prepare("SELECT count(*) AS n FROM sources WHERE kind = 'url'").get().n); } finally { raw.close(); } };
+      assert.equal((await index()).isError, false);
+      body = "urlnewword page text";
+      assert.equal((await index()).isError, false);
+      assert.equal(count(), 1);
+      assert.equal((await ctxSearch.handler({ queries: ["urloldword"] }, ctx)).text.includes("urloldword"), false);
+      assert.ok((await ctxSearch.handler({ queries: ["urlnewword"] }, ctx)).text.includes("urlnewword page text"));
+      const same = await index();
+      assert.ok(same.text.includes("Unchanged since s2"), same.text);
+      assert.equal(count(), 1);
+    } finally { rmSync(root, { recursive: true, force: true }); await p.close(); }
+  });
+
+  test("[#1602] D-1602-FETCH-CHARSET-1: ctx_index url decodes a windows-1253 page by its header or its meta charset; its Greek is searchable", async () => {
+    const greek = Buffer.from("c720ebddeee720e1ebf6e1e2e7f4ef20e5dfede1e920e5e4fe2e", "hex"); // "Η λέξη αλφαβητο είναι εδώ." in windows-1253
+    const page = (meta) => Buffer.concat([Buffer.from(`<html><head>${meta}<title>Greek page</title></head><body><h1>Greek page</h1><p>`), greek, Buffer.from("</p></body></html>")]);
+    const p = await recordingProxy((req, res) => {
+      if (req.url.endsWith("/header")) { res.writeHead(200, { "content-type": "text/html; charset=windows-1253" }); res.end(page("")); return true; }
+      if (req.url.endsWith("/meta")) { res.writeHead(200, { "content-type": "text/html" }); res.end(page('<meta http-equiv="Content-Type" content="text/html; charset=windows-1253">')); return true; }
+      if (req.url.endsWith("/meta5")) { res.writeHead(200, { "content-type": "text/html" }); res.end(page("<meta charset='WINDOWS-1253'>")); return true; }
+      if (req.url.endsWith("/latin1")) { res.writeHead(200, { "content-type": "text/plain; charset=ISO-8859-1" }); res.end(Buffer.from("caf\xe9 cr\xe8me", "latin1")); return true; }
+      return false;
+    });
+    try {
+      for (const [path, word] of [["header", "αλφαβητο"], ["meta", "αλφαβητο"], ["meta5", "αλφαβητο"], ["latin1", "crème"]]) {
+        const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-1602-")));
+        try {
+          const out = await withProxyEnv({ HTTP_PROXY: `http://127.0.0.1:${p.port}` }, () => ctxIndex.handler({ url: `http://docs.parity.test/${path}` }, ctxFor(root)));
+          assert.equal(out.isError, false, out.text);
+          const hit = await ctxSearch.handler({ queries: [word] }, ctxFor(root));
+          assert.ok(hit.text.includes(word), `${path}: ${hit.text}`);
+          assert.ok(!hit.text.includes("\ufffd"), `${path}: no replacement characters: ${hit.text}`);
+        } finally { rmSync(root, { recursive: true, force: true }); }
+      }
+    } finally { await p.close(); }
+  });
+
+  // #1603 D-1603-FETCH-ENCODING-1: the fetcher names the codings it decodes (gzip, deflate, br) and decodes the body by
+  // its content-encoding before it is indexed; a coding it cannot decode fails the fetch instead of indexing bytes.
+  test("[#1603] D-1603-FETCH-ENCODING-1: ctx_index url decodes a gzip, deflate or br body; an unknown coding is a fetch error", async () => {
+    const html = "<html><head><title>Packed</title></head><body><h1>Packed page</h1><p>The zebrafinch quokka sentence lives here.</p></body></html>";
+    const codings = { gzip: zlib.gzipSync(html), deflate: zlib.deflateSync(html), br: zlib.brotliCompressSync(html), "x-unknown": Buffer.from(html) };
+    const p = await recordingProxy((req, res) => {
+      const c = req.url.split("/").pop();
+      if (codings[c] === undefined) return false;
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-encoding": c });
+      res.end(codings[c]);
+      return true;
+    });
+    try {
+      for (const c of ["gzip", "deflate", "br"]) {
+        const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-1603-")));
+        try {
+          const out = await withProxyEnv({ HTTP_PROXY: `http://127.0.0.1:${p.port}` }, () => ctxIndex.handler({ url: `http://docs.parity.test/${c}` }, ctxFor(root)));
+          assert.equal(out.isError, false, out.text);
+          const hit = await ctxSearch.handler({ queries: ["zebrafinch quokka"] }, ctxFor(root));
+          assert.ok(hit.text.includes("zebrafinch quokka sentence"), `${c}: ${hit.text}`);
+        } finally { rmSync(root, { recursive: true, force: true }); }
+      }
+      assert.equal(p.asked.get("http://docs.parity.test/gzip"), "gzip, deflate, br", "the request names the codings it decodes");
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-1603-")));
+      try {
+        const bad = await withProxyEnv({ HTTP_PROXY: `http://127.0.0.1:${p.port}` }, () => ctxIndex.handler({ url: "http://docs.parity.test/x-unknown" }, ctxFor(root)));
+        assert.equal(bad.isError, true, bad.text);
+        assert.equal(bad.text, "Fetch failed: content-encoding x-unknown. Fix: check the URL or proxy.");
+      } finally { rmSync(root, { recursive: true, force: true }); }
+    } finally { await p.close(); }
   });
 
   test("[M2] GP4/fetch-error-one-line-cause: an unreachable url gives one line with the low-level code, no stack (#1135)", async () => {
@@ -3303,28 +4075,127 @@ describe("PRD-v2 section 8 / safeFetch", () => {
     return { url: `http://127.0.0.1:${srv.address().port}`, hits: () => hits, close: () => new Promise((r) => srv.close(r)) };
   }
 
-  test("GP5/http-proxy-honored: HTTP_PROXY is the connect target and the SSRF check runs on it", async () => {
-    const p = await countingProxy();
+  test("GP5/http-proxy-honored: a private HTTP_PROXY from env is not a target; a public http target goes through it (#1403)", async () => {
+    const p = await recordingProxy();
     try {
-      await withEnv({ HTTP_PROXY: p.url }, () =>
-        assert.rejects(safeFetch("http://example.com/", new AbortController().signal), (err) => {
-          assert.equal(err.code, "SSRF");
-          assert.equal(err.message, "Blocked private address 127.0.0.1. Fix: use a public URL.");
-          return true;
-        }));
-      assert.equal(p.hits(), 0, "no socket may reach a private proxy");
+      const out = await withEnv({ HTTP_PROXY: `http://127.0.0.1:${p.port}` }, () =>
+        safeFetch("http://docs.parity.test/page", AbortSignal.timeout(5000)));
+      assert.equal(out.body.toString("utf8"), "proxied");
+      assert.deepEqual(p.seen, [{ method: "GET", url: "http://docs.parity.test/page" }]);
     } finally { await p.close(); }
   });
 
-  test("GP5/http-proxy-honored: HTTPS_PROXY and lower-case https_proxy are read for https URLs", async () => {
-    for (const key of ["HTTPS_PROXY", "https_proxy"]) {
-      await withEnv({ [key]: "http://localhost:9" }, () =>
-        assert.rejects(safeFetch("https://example.com/", new AbortController().signal), (err) => {
+  test("GP5/http-proxy-honored: HTTPS_PROXY and lower-case https_proxy on a private address get the CONNECT (#1403)", async () => {
+    const p = await recordingProxy();
+    try {
+      for (const key of ["HTTPS_PROXY", "https_proxy"]) {
+        // 127.0.0.1, and gateway.docker.internal as the Docker sandbox names its proxy (a private address).
+        for (const proxy of [`http://127.0.0.1:${p.port}`, `http://gateway.docker.internal:${p.port}`]) {
+          const before = p.seen.length;
+          await withDns({ "gateway.docker.internal": "127.0.0.1" }, () => withEnv({ [key]: proxy }, () =>
+            assert.rejects(safeFetch("https://docs.parity.test/page", AbortSignal.timeout(5000)), (err) => {
+              assert.equal(err.message, "Fetch failed: 403. Fix: check the URL or proxy.", key + " " + proxy);
+              return true;
+            })));
+          assert.deepEqual(p.seen.slice(before), [{ method: "CONNECT", url: "docs.parity.test:443" }], key + " " + proxy);
+        }
+      }
+    } finally { await p.close(); }
+  });
+
+  test("#1403: through a proxy, a private target is still blocked by name and no socket reaches the proxy", async () => {
+    // The guard checks the URL the model chose, on every hop. Literals, localhost, gateway.docker.internal as a TARGET,
+    // and a name that resolves to a private address all stay blocked, behind a private proxy and behind a public one.
+    const dnsMap = { "gateway.docker.internal": "192.168.65.254", "metadata.internal.test": "10.0.0.5", "proxy.public.test": "203.0.113.7" };
+    const targets = ["127.0.0.1", "169.254.169.254", "10.1.2.3", "localhost", "gateway.docker.internal", "metadata.internal.test"];
+    const p = await recordingProxy();
+    try {
+      for (const proxyHost of ["127.0.0.1", "proxy.public.test"]) {
+        for (const scheme of ["http", "https"]) {
+          const key = scheme === "https" ? "HTTPS_PROXY" : "HTTP_PROXY";
+          for (const host of targets) {
+            await withDns(dnsMap, () => withEnv({ [key]: `http://${proxyHost}:${p.port}` }, () =>
+              assert.rejects(safeFetch(`${scheme}://${host}/latest/meta-data`, AbortSignal.timeout(5000)), (err) => {
+                assert.equal(err.message, "Blocked private address " + host + ". Fix: use a public URL.", `${scheme} ${host} via ${proxyHost}`);
+                return true;
+              })));
+          }
+        }
+      }
+      assert.equal(p.conns(), 0, "no socket may reach the proxy for a private target: " + JSON.stringify(p.seen));
+    } finally { await p.close(); }
+  });
+
+  test("#1403: through a private proxy, a redirect to 169.254.169.254 is blocked on its hop", async () => {
+    const p = await recordingProxy((req, res) => {
+      res.writeHead(302, { location: "http://169.254.169.254/latest/meta-data" });
+      res.end();
+      return true;
+    });
+    try {
+      await withEnv({ HTTP_PROXY: `http://127.0.0.1:${p.port}` }, () =>
+        assert.rejects(safeFetch("http://docs.parity.test/start", AbortSignal.timeout(5000)), (err) => {
           assert.equal(err.code, "SSRF");
-          assert.ok(err.message.includes("localhost"), err.message);
+          assert.equal(err.message, "Blocked private address 169.254.169.254. Fix: use a public URL.");
           return true;
         }));
-    }
+      assert.deepEqual(p.seen, [{ method: "GET", url: "http://docs.parity.test/start" }], "only the first hop reaches the proxy");
+    } finally { await p.close(); }
+  });
+
+  // #1462: a redirect keeps the scheme at https or moves it up; an https -> http hop is refused before any request.
+  // The local server plays both schemes: the https module is routed to it (TLS is not under test, the redirect rule is).
+  // docs.parity.test resolves to a public test address (_parity-net-shim.mjs), so the SSRF check of every hop still runs.
+  async function schemeServer() {
+    const seen = [];
+    const srv = createServer((req, res) => {
+      seen.push(req.headers["x-test-scheme"] + " " + req.url);
+      const base = `://docs.parity.test:${srv.address().port}`;
+      const to = { "/https-to-http": "http" + base + "/page", "/https-to-https": "https" + base + "/page", "/http-to-https": "https" + base + "/page" }[req.url];
+      if (to !== undefined) { res.writeHead(302, { location: to }); res.end(); return; }
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("page body");
+    });
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const prev = https.request;
+    https.request = (opts, ...rest) => http.request({ ...opts, host: "127.0.0.1", headers: { ...opts.headers, "x-test-scheme": "https" } }, ...rest);
+    return {
+      base: `docs.parity.test:${srv.address().port}`, seen,
+      close: () => new Promise((r) => { https.request = prev; srv.closeAllConnections(); srv.close(r); }),
+    };
+  }
+
+  test("#1462: a redirect from https to http is refused and the http hop is never requested", async () => {
+    const s = await schemeServer();
+    try {
+      await withEnv({}, () =>
+        assert.rejects(safeFetch(`https://${s.base}/https-to-http`, AbortSignal.timeout(5000)), (err) => {
+          assert.equal(err.code, "FETCH_FAILED");
+          assert.ok(err.message.includes("ERR_REDIRECT_DOWNGRADE"), err.message);
+          return true;
+        }));
+      assert.deepEqual(s.seen, ["https /https-to-http"], "only the https hop reaches the server");
+    } finally { await s.close(); }
+  });
+
+  test("#1462: a redirect from https to https is followed", async () => {
+    const s = await schemeServer();
+    try {
+      const out = await withEnv({}, () => safeFetch(`https://${s.base}/https-to-https`, AbortSignal.timeout(5000)));
+      assert.equal(out.body.toString("utf8"), "page body");
+      assert.equal(out.finalUrl, `https://${s.base}/page`);
+      assert.deepEqual(s.seen, ["https /https-to-https", "https /page"]);
+    } finally { await s.close(); }
+  });
+
+  test("#1462: a redirect from http to https is followed", async () => {
+    const s = await schemeServer();
+    try {
+      const out = await withEnv({}, () => safeFetch(`http://${s.base}/http-to-https`, AbortSignal.timeout(5000)));
+      assert.equal(out.body.toString("utf8"), "page body");
+      assert.equal(out.finalUrl, `https://${s.base}/page`);
+      assert.deepEqual(s.seen, ["undefined /http-to-https", "https /page"]);
+    } finally { await s.close(); }
   });
 
   test("HTTP_PROXY is not used for an https URL (per-scheme)", async () => {
@@ -3348,6 +4219,49 @@ describe("PRD-v2 section 8 / safeFetch", () => {
         assert.ok(!err.message.includes("127.0.0.1"), err.message);
         return true;
       }));
+  });
+
+  // #1518: NO_PROXY=* and NO_PROXY=example.com:443 still sent the request to the proxy; so did a CIDR entry for an IP
+  // literal. The common NO_PROXY forms (curl, Node's own env proxy): "*" matches every host, "host:port" matches that
+  // host on that port only, a "*." or "." prefix matches the subdomains, an a.b.c.d/n entry matches an IP literal in
+  // that range. The target's SSRF check runs on the direct path as on every hop (D-1403-PROXY-NOT-TARGET-1).
+  test("[#1518] NO_PROXY *, host:port, *.suffix and CIDR skip the proxy; a host:port entry for another port does not", async () => {
+    const direct = createServer((req, res) => { res.writeHead(200, { "content-type": "text/plain" }); res.end("direct"); });
+    await new Promise((r) => direct.listen(0, "127.0.0.1", r));
+    const port = direct.address().port;
+    const p = await recordingProxy();
+    try {
+      const page = `http://docs.parity.test:${port}/page`;
+      const literal = `http://203.0.113.7:${port}/page`; // _parity-net-shim: 203.0.113.7 (TEST-NET-3) connects to 127.0.0.1
+      for (const [no, url] of [["*", page], [` *, other.example`, page], [`docs.parity.test:${port}`, page], ["*.parity.test", page], ["203.0.113.0/24", literal]]) {
+        const out = await withEnv({ HTTP_PROXY: `http://127.0.0.1:${p.port}`, NO_PROXY: no }, () => safeFetch(url, AbortSignal.timeout(5000)));
+        assert.equal(out.body.toString("utf8"), "direct", `NO_PROXY=${no} ${url}`);
+      }
+      assert.deepEqual(p.seen, [], "no request reached the proxy");
+      const out = await withEnv({ HTTP_PROXY: `http://127.0.0.1:${p.port}`, NO_PROXY: "docs.parity.test:1" }, () => safeFetch(page, AbortSignal.timeout(5000)));
+      assert.equal(out.body.toString("utf8"), "proxied");
+      assert.deepEqual(p.seen, [{ method: "GET", url: page }]);
+    } finally {
+      await p.close();
+      direct.closeAllConnections();
+      await new Promise((r) => direct.close(r));
+    }
+  });
+
+  // #1518: HTTPS_PROXY=https://proxy:8443 failed at once with FETCH_FAILED ERR_INVALID_PROTOCOL. An https:// proxy URL
+  // means TLS to the proxy: the first bytes on the proxy socket are a TLS handshake record (content type 0x16).
+  test("[#1518] an https:// proxy URL opens TLS to the proxy, never ERR_INVALID_PROTOCOL", async () => {
+    let first;
+    const tlsProxy = createTcpServer((sock) => sock.once("data", (b) => { first ??= b[0]; sock.destroy(); }));
+    await new Promise((r) => tlsProxy.listen(0, "127.0.0.1", r));
+    try {
+      await withEnv({ HTTPS_PROXY: `https://127.0.0.1:${tlsProxy.address().port}` }, () =>
+        assert.rejects(safeFetch("https://docs.parity.test/page", AbortSignal.timeout(5000)), (err) => {
+          assert.ok(!err.message.includes("ERR_INVALID_PROTOCOL"), err.message);
+          return true;
+        }));
+      assert.equal(first, 0x16, "the proxy got a TLS handshake record");
+    } finally { await new Promise((r) => tlsProxy.close(r)); }
   });
 
   test("SSRF covers private, IPv6 and IPv4-mapped targets", async () => {
@@ -3380,9 +4294,10 @@ describe("PRD-v2 section 8 / safeFetch", () => {
       }));
     }
     for (const ok of ["8.8.8.8", "100.128.0.1", "198.20.0.1", "[2001:4860:4860::8888]", "[64:ff9b::808:808]", "[2002:808:808::]"]) {
-      // Public targets pass the check: through the loopback proxy the block names the proxy, not the origin.
+      // Public targets pass the check and go on to the loopback proxy from env (#1403: the proxy is not a target), which
+      // refuses the connection on port 9.
       await withEnv({ HTTP_PROXY: "http://127.0.0.1:9" }, () => assert.rejects(safeFetch("http://" + ok + "/", new AbortController().signal), (err) => {
-        assert.equal(err.message, "Blocked private address 127.0.0.1. Fix: use a public URL.", ok);
+        assert.equal(err.message, "Fetch failed: ECONNREFUSED. Fix: check the URL or proxy.", ok);
         return true;
       }));
     }
@@ -3407,6 +4322,148 @@ describe("PRD-v2 section 8 / safeFetch", () => {
     } finally { await new Promise((r) => srv.close(r)); }
   });
 
+  // ---- #1403 Fake-IP DNS (D-SSRF-FAKEIP-1, amends D-SSRF-RANGES-1) ----
+  // Mihomo/OpenClash Fake-IP DNS answers every public name with an address in 198.18.0.0/15. safeFetch learns this once
+  // per process: it resolves a random name under .invalid (RFC 6761: never resolves). NXDOMAIN means a normal resolver;
+  // an answer inside 198.18.0.0/15 means Fake-IP, and only then does a DNS-resolved name in 198.18.0.0/15 pass.
+  // Each test imports a fresh fetch.ts, so its per-process probe cache starts empty.
+  let fakeIpRun = 0;
+  async function freshSafeFetch() {
+    fakeIpRun += 1;
+    return (await import(new URL("../src/core/sandbox/fetch.ts?fake-ip=" + fakeIpRun, import.meta.url).href)).safeFetch;
+  }
+  // probe: an address the resolver gives every *.invalid name, "nxdomain", or "hang". names: exact name -> address.
+  function fakeIpDns(probe, names) {
+    const seen = { probes: 0 };
+    const resolve = (name) => {
+      if (name.endsWith(".invalid")) {
+        seen.probes += 1;
+        if (probe === "nxdomain") throw Object.assign(new Error("queryA ENOTFOUND " + name), { code: "ENOTFOUND" });
+        if (probe === "hang") return new Promise(() => {});
+        return probe;
+      }
+      return names[name];
+    };
+    return { resolve, seen };
+  }
+  // The Fake-IP pool address has no host here: a request to it goes to the local server (the guard still runs first).
+  async function withRoute(address, fn) {
+    const prev = http.request;
+    http.request = (opts, ...rest) =>
+      prev.call(http, opts && typeof opts === "object" && opts.host === address ? { ...opts, host: "127.0.0.1" } : opts, ...rest);
+    try { return await fn(); } finally { http.request = prev; }
+  }
+  async function localServer(handler) {
+    let hits = 0;
+    const srv = createServer((req, res) => { hits += 1; handler(req, res); });
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    return { port: srv.address().port, hits: () => hits, close: () => new Promise((r) => srv.close(r)) };
+  }
+  const FAKE_POOL_HIT = "198.18.0.9";
+  const blockedText = (host) => "Blocked private address " + host + ". Fix: use a public URL.";
+
+  test("#1403 Fake-IP: a public name the Fake-IP resolver puts in 198.18.0.0/15 is fetched; the probe runs once per process", async () => {
+    const safe = await freshSafeFetch();
+    const fake = fakeIpDns("198.18.0.1", { "github.test": FAKE_POOL_HIT });
+    const srv = await localServer((req, res) => res.end("fake-ip ok"));
+    try {
+      await withDns(fake.resolve, () => withRoute(FAKE_POOL_HIT, () => withEnv({}, async () => {
+        for (let i = 0; i < 3; i += 1) {
+          const out = await safe(`http://github.test:${srv.port}/`, AbortSignal.timeout(5000));
+          assert.equal(out.body.toString("utf8"), "fake-ip ok");
+        }
+      })));
+      assert.equal(srv.hits(), 3);
+      assert.equal(fake.seen.probes, 1, "one cached probe per process, not one per request");
+    } finally { await srv.close(); }
+  });
+
+  test("#1403 Fake-IP: IP literals in 198.18.0.0/15 and names on loopback, RFC 1918, link-local and 100.64/10 stay blocked", async () => {
+    const safe = await freshSafeFetch();
+    const fake = fakeIpDns("198.18.0.1", {
+      "loop.test": "127.0.0.1", "lan.test": "10.0.0.5", "meta.test": "169.254.169.254", "cgnat.test": "100.64.0.1",
+    });
+    for (const host of ["198.18.0.9", "198.19.255.1", "loop.test", "lan.test", "meta.test", "cgnat.test"]) {
+      await withDns(fake.resolve, () => withEnv({}, () =>
+        assert.rejects(safe(`http://${host}/latest/meta-data`, AbortSignal.timeout(5000)), (err) => {
+          assert.equal(err.code, "SSRF", host);
+          assert.equal(err.message, blockedText(host), host);
+          return true;
+        })));
+    }
+  });
+
+  test("#1403 Fake-IP: when the probe gets NXDOMAIN or an address outside 198.18.0.0/15, a name in 198.18.0.0/15 stays blocked", async () => {
+    // NXDOMAIN: a normal resolver. 10.0.0.1 / 203.0.113.9: a resolver that rewrites NXDOMAIN, not a Fake-IP pool.
+    for (const probe of ["nxdomain", "10.0.0.1", "203.0.113.9"]) {
+      const safe = await freshSafeFetch();
+      const fake = fakeIpDns(probe, { "github.test": FAKE_POOL_HIT });
+      await withDns(fake.resolve, () => withEnv({}, () =>
+        assert.rejects(safe("http://github.test/", AbortSignal.timeout(5000)), (err) => {
+          assert.equal(err.message, blockedText("github.test"), probe);
+          return true;
+        })));
+    }
+  });
+
+  test("#1403 Fake-IP: a probe that never answers is bounded and gives no exemption", async () => {
+    const safe = await freshSafeFetch();
+    const fake = fakeIpDns("hang", { "github.test": FAKE_POOL_HIT });
+    const t0 = Date.now();
+    await withDns(fake.resolve, () => withEnv({}, () =>
+      assert.rejects(safe("http://github.test/", AbortSignal.timeout(15000)), (err) => {
+        assert.equal(err.message, blockedText("github.test"));
+        return true;
+      })));
+    assert.ok(Date.now() - t0 < 5000, "the probe has a short timeout: " + (Date.now() - t0) + " ms");
+  });
+
+  test("#1403 Fake-IP: the normal path sends no probe", async () => {
+    const safe = await freshSafeFetch();
+    const fake = fakeIpDns("nxdomain", {});
+    const srv = await localServer((req, res) => res.end("normal ok"));
+    try {
+      // _parity-net-shim: docs.parity.test resolves to 203.0.113.7 (public) and connects to this server.
+      await withDns(fake.resolve, () => withEnv({}, async () => {
+        const out = await safe(`http://docs.parity.test:${srv.port}/`, AbortSignal.timeout(5000));
+        assert.equal(out.body.toString("utf8"), "normal ok");
+      }));
+      assert.equal(fake.seen.probes, 0, "no address in 198.18.0.0/15, so no probe lookup");
+    } finally { await srv.close(); }
+  });
+
+  test("#1403 Fake-IP: every redirect hop is still checked (link-local, a 198.18 literal, a name on RFC 1918)", async () => {
+    const safe = await freshSafeFetch();
+    const fake = fakeIpDns("198.18.0.1", { "github.test": FAKE_POOL_HIT, "lan.test": "10.0.0.5" });
+    for (const [location, host] of [["http://169.254.169.254/latest/meta-data", "169.254.169.254"],
+      ["http://198.18.0.7/", "198.18.0.7"], ["http://lan.test/", "lan.test"]]) {
+      const srv = await localServer((req, res) => { res.writeHead(302, { location }); res.end(); });
+      try {
+        await withDns(fake.resolve, () => withRoute(FAKE_POOL_HIT, () => withEnv({}, () =>
+          assert.rejects(safe(`http://github.test:${srv.port}/start`, AbortSignal.timeout(5000)), (err) => {
+            assert.equal(err.code, "SSRF", location);
+            assert.equal(err.message, blockedText(host), location);
+            return true;
+          }))));
+        assert.equal(srv.hits(), 1, "only the first hop reaches the server: " + location);
+      } finally { await srv.close(); }
+    }
+  });
+
+  test("#1403 Fake-IP: through a proxy from env (the Mihomo mixed port), a Fake-IP name reaches the proxy", async () => {
+    const safe = await freshSafeFetch();
+    const fake = fakeIpDns("198.18.0.1", { "github.test": FAKE_POOL_HIT });
+    const p = await recordingProxy();
+    try {
+      await withDns(fake.resolve, () => withEnv({ HTTPS_PROXY: `http://127.0.0.1:${p.port}` }, () =>
+        assert.rejects(safe("https://github.test/", AbortSignal.timeout(5000)), (err) => {
+          assert.equal(err.message, "Fetch failed: 403. Fix: check the URL or proxy.");
+          return true;
+        })));
+      assert.deepEqual(p.seen, [{ method: "CONNECT", url: "github.test:443" }]);
+    } finally { await p.close(); }
+  });
+
   test("GP5/fetch-error-one-line: every failure is one line, code FETCH_FAILED or SSRF", async () => {
     const cases = ["not a url", "ftp://example.com/x", "http://cm-v2-unreachable.invalid.test/x"];
     for (const u of cases) {
@@ -3427,6 +4484,93 @@ describe("PRD-v2 section 8 / safeFetch", () => {
       assert.equal(err.message, "Fetch failed: ABORT_ERR. Fix: check the URL or proxy.");
       return true;
     }));
+  });
+
+  // ---- #1380 (D-1380-FETCH-UA-1): every request names itself like v1 did (v1 undici sent user-agent and accept) ----
+  // The local server acts like en.wikipedia.org: 403 for a request without a user-agent, else 200 and the headers it
+  // got as JSON. _parity-net-shim moves only the last hop (docs.parity.test -> 127.0.0.1); the SSRF check still runs.
+  const UA_PREFIX = "context-mode/";
+  const UA_SUFFIX = " (+https://github.com/PedroHenriqueNS/context-mode-plus)";
+  function assertNamed(h, where) {
+    const ua = h["user-agent"] ?? "";
+    assert.ok(ua.startsWith(UA_PREFIX) && ua.endsWith(UA_SUFFIX) && ua.length > UA_PREFIX.length + UA_SUFFIX.length, where + ": user-agent " + JSON.stringify(ua));
+    assert.equal(h.accept, "*/*", where + ": accept");
+  }
+  async function uaServer(onReq) {
+    const seen = [];
+    const srv = createServer((req, res) => {
+      seen.push({ method: req.method, url: req.url, headers: req.headers });
+      if (onReq && onReq(req, res, srv)) return;
+      if (!req.headers["user-agent"]) { res.writeHead(403); res.end("forbidden"); return; }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(req.headers));
+    });
+    srv.on("connect", (req, sock) => {
+      seen.push({ method: "CONNECT", url: req.url, headers: req.headers });
+      sock.end("HTTP/1.1 403 Forbidden\r\n\r\n");
+    });
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    return { srv, seen, port: srv.address().port, close: () => new Promise((r) => srv.close(r)) };
+  }
+
+  test("#1380: a direct request sends user-agent and accept, so a host that needs them answers 200", async () => {
+    const s = await uaServer();
+    try {
+      const out = await withEnv({}, () => safeFetch("http://docs.parity.test:" + s.port + "/wiki/Node.js", AbortSignal.timeout(5000)));
+      assertNamed(JSON.parse(out.body.toString("utf8")), "direct");
+      assert.equal(s.seen.length, 1);
+    } finally { await s.close(); }
+  });
+
+  test("#1380: a redirect hop sends the same user-agent and accept", async () => {
+    const s = await uaServer((req, res) => {
+      if (req.url !== "/start") return false;
+      res.writeHead(301, { location: "/final" });
+      res.end();
+      return true;
+    });
+    try {
+      const out = await withEnv({}, () => safeFetch("http://docs.parity.test:" + s.port + "/start", AbortSignal.timeout(5000)));
+      assert.ok(out.finalUrl.endsWith("/final"), out.finalUrl);
+      assert.deepEqual(s.seen.map((x) => x.url), ["/start", "/final"]);
+      for (const x of s.seen) assertNamed(x.headers, "hop " + x.url);
+    } finally { await s.close(); }
+  });
+
+  test("#1380: through HTTP_PROXY the proxied request sends user-agent and accept", async () => {
+    const s = await uaServer();
+    try {
+      const proxy = "http://docs.parity.test:" + s.port;
+      const out = await withEnv({ HTTP_PROXY: proxy }, () => safeFetch("http://origin.example/page", AbortSignal.timeout(5000)));
+      assert.equal(s.seen[0].url, "http://origin.example/page", "the proxy got the absolute URL");
+      assertNamed(JSON.parse(out.body.toString("utf8")), "http proxy");
+    } finally { await s.close(); }
+  });
+
+  test("#1380: through HTTPS_PROXY the CONNECT request sends user-agent and accept", async () => {
+    const s = await uaServer();
+    try {
+      const proxy = "http://docs.parity.test:" + s.port;
+      await withEnv({ HTTPS_PROXY: proxy }, () => assert.rejects(safeFetch("https://origin.example/page", AbortSignal.timeout(5000)), (err) => {
+        assert.equal(err.code, "FETCH_FAILED");
+        return true;
+      }));
+      const connect = s.seen.find((x) => x.method === "CONNECT");
+      assert.ok(connect, "the proxy got a CONNECT");
+      assert.equal(connect.url, "origin.example:443");
+      assertNamed(connect.headers, "CONNECT");
+    } finally { await s.close(); }
+  });
+
+  test("#1380: a non-2xx reply names the status and the host in one line", async () => {
+    const s = await uaServer((req, res) => { res.writeHead(403); res.end("forbidden"); return true; });
+    try {
+      await withEnv({}, () => assert.rejects(safeFetch("http://docs.parity.test:" + s.port + "/wiki/x", AbortSignal.timeout(5000)), (err) => {
+        assert.equal(err.code, "FETCH_FAILED");
+        assert.equal(err.message, "Fetch failed: 403 from docs.parity.test. Fix: check the URL or proxy.");
+        return true;
+      }));
+    } finally { await s.close(); }
   });
 
   test("an IP-literal private origin is blocked even when a proxy is set (B57 hop rule)", async () => {

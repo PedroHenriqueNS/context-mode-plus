@@ -1,5 +1,14 @@
 # Changelog (context-mode-plus)
 
+## 2.2.23-plus.1 — 2026-12-22
+
+- Base atualizada para o upstream context-mode 2.2.23 (27 versões e 724 commits desde a 2.1.7). Principais novidades: OMP (oh-my-pi) como 11º agente; reindexar um caminho ou URL substitui o texto antigo; a retenção roda mesmo com outra sessão aberta; falhas de ferramentas entram no journal; saídas grandes são gravadas em partes depois da resposta; muitas correções de setup, doctor, busca e Windows.
+- **Atenção:** o banco do projeto (`context.db`) migra do esquema 6 para o 12, sem volta. Reinicie todas as sessões abertas depois de atualizar; os hooks e servidores ainda na 2.1.7 passam a receber `SCHEMA_STALE`.
+- Mantido do fork: identidade própria, `ctx_search` com `sort: "timeline"` devolvendo a página mais recente (agora também dentro de uma única fonte) e o gate com `HOME` temporário.
+- Identidade do fork aplicada ao código novo: o rollback e o `--remove` do setup desfazem o marketplace `context-mode-plus` (e nunca o do upstream), `install.md`, a página do OMP, o User-Agent do `ctx_index` com `url` e a mensagem que interrompe o upgrade da 1.x.
+- Os jobs novos `fixed-on-main` e `ci-verified` não rodam no fork.
+- A variável de ambiente que mudava o gatilho de substituição deixou de ter efeito (decisão do upstream): os 4.096 bytes são constantes.
+
 ## 2.1.7-plus.1 — 2026-11-10
 
 - Nova base: upstream context-mode 2.1.7, reescrita completa (Node 24.15+, `node:sqlite`, ferramentas `ctx_execute`, `ctx_batch`, `ctx_index`, `ctx_search`, `ctx_resume`, …). As mudanças do fork 1.x foram descartadas: a 2.x já cobre o eco de código e a deduplicação em lote, e torna desnecessários os lembretes, o filtro de subagentes, o reparo do registro e o adiamento do Bash ao RTK.

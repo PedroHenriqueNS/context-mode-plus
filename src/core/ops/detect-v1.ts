@@ -9,15 +9,16 @@ import type { V1Finding } from "../contracts/types.ts";
 import { hostConfigValueAt, isNodeCommand, parseHostConfig, tomlTableSpans } from "./host-config.ts";
 import { hostText } from "./host-text.ts";
 import { reachedThroughLink } from "../project/contain.ts";
+import { opencodeCacheDirOf } from "../project/config-dir.ts";
 import {
   AGENT_HOME_DIR, CLAUDE_USER_CONFIG_FILE, CONFIG_JSON_FILE, CONFIG_TOML_FILE, DATA_ROOT, GITHUB_DIR_NAME,
   HOOKS_JSON_FILE, HOOKS_KEY, KIRO_AGENT_FILE, KIRO_AGENT_FILE_EXT, KIRO_AGENT_NAME_KEY, KIRO_AGENTS_DIR,
-  KIRO_STEERING_FILE, MCP_SERVERS_KEY, OPENCODE_CONFIG_FILES, OPENCODE_GIT_SPEC, OPENCODE_PLUGIN_KEY, PI_GIT_PACKAGE,
+  KIRO_STEERING_FILE, MCP_SERVERS_KEY, OPENCODE_CACHE_PACKAGES_DIR, OPENCODE_CONFIG_FILES, OPENCODE_GIT_SPEC, OPENCODE_NPM_LATEST, OPENCODE_PLUGIN_KEY, PI_GIT_PACKAGE,
   OWN_HOOK_FILE, PI_AGENT_DIR, PI_CURRENT_MAJOR, PI_NODE_MODULES_DIR, PI_NPM_DIR, PI_PACKAGE_JSON_FILE, PI_PACKAGE_SOURCE_KEY, PI_PACKAGES_KEY, SERVER_KEY, SETTINGS_FILE, STATUS_LINE_KEY,
   V1_BIN_COMMAND, V1_CACHE_HEAL_EXTS, V1_CACHE_HEAL_NAME, V1_CODEX_HOOK_COMMAND, V1_CODEX_HOOKS_DIR,
   V1_DATA_DIR_NAME, V1_DATA_ROOT_ENTRIES, V1_HOOK_COMMAND, V1_HOOKS_DIR_NAME, V1_OPENCODE_PLUGIN_SPEC,
-  V1_PATH_SEPS, V1_PI_PACKAGE, V1_REASON, V1_SCRIPT_EXT, V1_SCRIPT_NAMES, V1_SESSIONS_DIR_NAME,
-  V1_STATUSLINE_COMMAND, V1_TMP_PREFIX, V1_TOML_SECTION_ROOT, SERVER_ENTRY_FILE, MCP_ARGS_FIELD, MCP_COMMAND_FIELD, MCP_ENV_FIELD, VSCODE_DIR_NAME, VSCODE_MCP_FILE,
+  V1_PATH_SEPS, V1_PI_PACKAGE, V1_REASON, V1_CODEX_SCRIPT_NAMES, V1_SCRIPT_NAMES, V1_SESSIONS_DIR_NAME,
+  V1_STATUSLINE_COMMAND, V1_TMP_PREFIX, V1_TOML_SECTION_ROOT, SERVER_ENTRY_FILE, MCP_ARGS_FIELD, MCP_COMMAND_FIELD, VSCODE_DIR_NAME, VSCODE_MCP_FILE,
   VSCODE_MCP_SERVERS_KEY, ZCODE_CLI_DIR, ZCODE_EVENTS_KEY,
 } from "../contracts/constants.ts";
 
@@ -143,8 +144,10 @@ function flatCommands(events: unknown, prefix: string[]): Cmd[] {
 const isV1Hook = (cmd: string): boolean =>
   cmd.includes(SERVER_KEY) && (V1_SCRIPT_NAMES.some((name) => cmd.includes(name)) || cmd.includes(V1_HOOK_COMMAND));
 
+/** #1364 D-1364-CODEX-V1-SCRIPT-1: a v1 Codex hook runs hooks/codex/<event>.mjs, one of the six v1.0.169 event scripts
+ *  (POSIX or Windows separators). A user's own script under a hooks/codex/ folder (~/.agents/hooks/codex/guard.mjs) is not v1. */
 const isCodexScript = (cmd: string): boolean =>
-  cmd.includes(V1_SCRIPT_EXT) && V1_PATH_SEPS.some((sep) => cmd.includes(V1_CODEX_HOOKS_DIR.join(sep) + sep));
+  V1_PATH_SEPS.some((sep) => V1_CODEX_SCRIPT_NAMES.some((name) => cmd.includes(V1_CODEX_HOOKS_DIR.join(sep) + sep + name)));
 
 function dataDir(dir: string, reason: string, out: V1Finding[]): void {
   if (existsSync(dir)) out.push(finding(dir, "", reason));
@@ -201,10 +204,10 @@ function scanCodex(agentHome: string, out: V1Finding[]): void {
   for (const span of readTomlTables(tomlFile)) { // real tables only: a header-looking line inside a multiline string is not one
     if (span.path[0] !== V1_TOML_SECTION_ROOT || span.path[1] !== SERVER_KEY) continue; // sibling servers (context-mode-x) are not ours
     // D-DOC-RT-1: v2 setup writes [mcp_servers.context-mode] too. It is v2 when it runs node on our server bundle; any
-    // sub-table (v1 [..tools.ctx_*]) or any other command (v1 `context-mode` bin) is the old section.
-    if (span.path.length === 2 && isV2McpTable(hostConfigValueAt(config, span.path))) continue;
-    // #1327 D-1327-CODEX-ENV-1: the env table of a v2 entry is the server env Codex passes (setup writes CODEX_HOME there).
-    if (span.path.length === 3 && span.path[2] === MCP_ENV_FIELD && isV2McpTable(hostConfigValueAt(config, span.path.slice(0, 2)))) continue;
+    // other command (v1 `context-mode` bin) is the old section, with every sub-table under it.
+    // #1327 D-1327-CODEX-ENV-1, #1359 D-1359-CODEX-TOOLS-1: a sub-table of a v2 entry is Codex config for that entry
+    // (env, tools.<tool> approval_mode), set by setup or by the user; v1.0.169 never wrote one.
+    if (isV2McpTable(hostConfigValueAt(config, span.path.slice(0, 2)))) continue;
     out.push(finding(tomlFile, span.header.trim(), V1_REASON.codexToml));
   }
   dataDir(join(agentHome, V1_DATA_DIR_NAME), V1_REASON.dataDir, out);
@@ -287,13 +290,23 @@ function scanPi(piAgentDir: string, agentHome: string, out: V1Finding[]): void {
   dataDir(join(agentHome, V1_DATA_DIR_NAME), V1_REASON.dataDir, out);
 }
 
-function scanOpencode(agentHome: string, out: V1Finding[]): void {
+/** D-1494-OC119-BARE-NATIVE-1 (#1494): OpenCode 1.19 loads the bare "context-mode" entry as context-mode@latest from
+ *  <cache>/packages/context-mode@latest and keeps that cached package (live run: 1.0.169 there stayed 1.0.169). The bare
+ *  entry loads v1 only while that cache holds context-mode 1.x; with no cache OpenCode fetches the current release. */
+export function opencodeBareLoadsV1(cacheDir: string): boolean {
+  const doc = readJson(join(cacheDir, OPENCODE_CACHE_PACKAGES_DIR, OPENCODE_NPM_LATEST, PI_NODE_MODULES_DIR, SERVER_KEY, PI_PACKAGE_JSON_FILE));
+  const major = Number.parseInt(isObj(doc) && typeof doc.version === "string" ? doc.version : "", 10);
+  return major < PI_CURRENT_MAJOR;
+}
+
+function scanOpencode(agentHome: string, cacheDir: string, out: V1Finding[]): void {
   for (const name of OPENCODE_CONFIG_FILES) {
     const file = join(agentHome, name);
     const doc = readJson(file);
     if (!isObj(doc) || !Array.isArray(doc[OPENCODE_PLUGIN_KEY])) continue;
+    let bareV1: boolean | undefined; // read the cache once, and only when the list holds the bare entry
     (doc[OPENCODE_PLUGIN_KEY] as unknown[]).forEach((spec, i) => {
-      if (spec === V1_OPENCODE_PLUGIN_SPEC) out.push(finding(file, keyPath(OPENCODE_PLUGIN_KEY, i), V1_REASON.opencodePlugin));
+      if (spec === V1_OPENCODE_PLUGIN_SPEC && (bareV1 ??= opencodeBareLoadsV1(cacheDir))) out.push(finding(file, keyPath(OPENCODE_PLUGIN_KEY, i), V1_REASON.opencodePlugin));
       if (spec === OPENCODE_GIT_SPEC) out.push(finding(file, keyPath(OPENCODE_PLUGIN_KEY, i), V1_REASON.opencodeGit)); // #1309
     });
     return; // ADR-0011: the first config found with .plugin[]
@@ -350,6 +363,7 @@ export interface V1Scope {
   codexDir?: string; // env CODEX_HOME (D-N6-CODEX-HOME-2); none → <home>/.codex
   geminiDir?: string; // env GEMINI_CLI_HOME + /.gemini (D-R38-GEMINI-HOME-1); none → <home>/.gemini
   opencodeDir?: string; // env OPENCODE_CONFIG_DIR / XDG_CONFIG_HOME (D-WIN-OPENCODE-DIR-1); none → <home>/.config/opencode
+  opencodeCacheDir?: string; // env XDG_CACHE_HOME (D-1494-OC119-BARE-NATIVE-1); none → <home>/.cache/opencode
   tmp?: string; // none → os.tmpdir()
 }
 
@@ -378,7 +392,7 @@ export function detectV1(agent: AgentId, home: string, scope: V1Scope = {}): V1F
     case "vscode": scanVscode(agentHome, project, out); break;
     case "kiro": scanKiro(agentHome, project, out); break;
     case "pi": scanPi(scope.piAgentDir !== undefined && scope.piAgentDir !== "" ? scope.piAgentDir : join(agentHome, PI_AGENT_DIR), agentHome, out); break; // D-WIN-PIDIR-1: empty is unset
-    case "opencode": scanOpencode(agentHome, out); break;
+    case "opencode": scanOpencode(agentHome, scope.opencodeCacheDir ?? opencodeCacheDirOf({}, home), out); break;
     case "zcode": scanZcode(agentHome, out); break;
   }
   scanAll(home, scope.tmp ?? tmpdir(), out);

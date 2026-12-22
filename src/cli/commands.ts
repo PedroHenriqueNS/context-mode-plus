@@ -16,7 +16,9 @@ import { dataRootOf, homeDirOf } from "../core/project/config-dir.ts";
 import { formUrl } from "../core/ops/doctor-issue.ts";
 import { formatError } from "../core/contracts/errors.ts";
 import { nodeTooOld } from "../core/hooks/fallback.ts";
-import { buildRegistry, detectAgents, printPlan, printText, runDoctor, runRemove, runSetup } from "../setup/index.ts";
+import { bundleVersion, compareVersions } from "../core/ops/doctor-env.ts";
+import { verifySums } from "../core/ops/verify-sums.ts";
+import { buildRegistry, detectAgents, LOCK_HELD, printPlan, printText, runDoctor, runRemove, runSetup } from "../setup/index.ts";
 import type { AgentResult, SetupContext, SetupResult } from "../setup/index.ts";
 import { HELP, parseFlags, UsageError, type Command, type Flags } from "./args.ts";
 
@@ -57,7 +59,7 @@ function table(agents: readonly AgentResult[]): string {
 }
 
 function failLines(agents: readonly AgentResult[]): string[] {
-  return agents.filter((a) => a.status === "FAIL").map((a) => `FAIL ${a.id}: ${a.reason ?? "failed"}. Fix: ${fixFor(a.id)}`);
+  return agents.filter((a) => a.status === "FAIL").map((a) => `FAIL ${a.id}: ${a.reason ?? "failed"}. Fix: ${a.fix ?? fixFor(a.id)}`);
 }
 
 function verboseLines(agents: readonly AgentResult[]): string[] {
@@ -231,9 +233,13 @@ async function finish(ui: Ui, command: string, res: SetupResult, writeReport: bo
   else if (ui.clack) ui.clack.note(table(res.agents), "Summary");
   else out(table(res.agents));
   if (ui.f.verbose && !ui.f.json) for (const l of verboseLines(res.agents)) err(l);
-  if (res.error) err(`FAIL ${command}: ${res.error}. Fix: context-mode ${command}${command === "setup" ? " --repair" : ""}`);
+  // #1429 D-1429-LOCK-1: a held lock is another run in progress, not a bug: its error names the holder and the fix
+  // (setup --repair takes the same lock), and it writes no report.
+  const lockHeld = res.error?.startsWith(LOCK_HELD) === true;
+  if (lockHeld) err(`${command}: ${res.error}`);
+  else if (res.error) err(`FAIL ${command}: ${res.error}. Fix: context-mode ${command}${command === "setup" ? " --repair" : ""}`);
   for (const l of failLines(res.agents)) err(l);
-  if (res.exitCode !== EXIT_OK) await report(ui, command, res, writeReport);
+  if (res.exitCode !== EXIT_OK && !lockHeld) await report(ui, command, res, writeReport);
   return res.exitCode;
 }
 
@@ -265,7 +271,7 @@ async function remove(ui: Ui): Promise<number> {
   const r = runRemove({ home: ui.ctx.home, env: ui.ctx.env });
   if (ui.f.json) out(JSON.stringify(r));
   else out(`Restored ${r.restored} file(s).`);
-  if (r.error) err(`FAIL remove: ${r.error}. Fix: context-mode setup --remove --yes`);
+  if (r.error) err(r.error.startsWith(LOCK_HELD) ? `remove: ${r.error}` : `FAIL remove: ${r.error}. Fix: context-mode setup --remove --yes`);
   return r.exitCode;
 }
 
@@ -284,7 +290,7 @@ async function setup(ui: Ui): Promise<number> {
   if (f.list) return list(ui);
   if (f.remove) return remove(ui);
   // #1328 D-NODE-OLD-1: Node first, before the agent prompt and any write; one line, no rollback, no report.
-  if (nodeTooOld(process.version)) { err(`context-mode: ${formatError("NODE_TOO_OLD", { v: process.version })}`); return EXIT_FAIL; }
+  if (nodeTooOld(process.version)) { err(`context-mode: ${formatError("NODE_TOO_OLD", { v: process.version, file: process.execPath })}`); return EXIT_FAIL; }
   if (f.dryRun) {
     const plan = await apply(ui, f.agents, true);
     if (f.json) out(JSON.stringify({ command: "setup", dryRun: true, ...plan }));
@@ -328,6 +334,8 @@ async function setup(ui: Ui): Promise<number> {
 }
 
 async function doctor(ui: Ui): Promise<number> {
+  // #1485: the same one NODE_TOO_OLD line as setup (D-NODE-OLD-1), before any agent check, report or issue hint.
+  if (nodeTooOld(process.version)) { err(`context-mode: ${formatError("NODE_TOO_OLD", { v: process.version, file: process.execPath })}`); return EXIT_FAIL; }
   const spin = spinner(ui);
   const res = await runDoctor({
     ...ui.ctx, agents: ui.f.agents,
@@ -343,7 +351,7 @@ async function doctor(ui: Ui): Promise<number> {
   const p = ui.clack;
   if (!p || code === EXIT_OK) return code;
   let worst = code;
-  for (const a of res.agents.filter((x) => x.status === "FAIL")) {
+  for (const a of res.agents.filter((x) => x.status === "FAIL" && x.fix === undefined)) { // a.fix: setup cannot fix it
     const ok = await p.confirm({ message: `Fix ${a.id} now? (runs ${fixFor(a.id)})`, initialValue: true });
     if (p.isCancel(ok)) return EXIT_SIGINT;
     if (!ok) continue;
@@ -368,6 +376,9 @@ async function upgrade(ui: Ui): Promise<number> {
   const install = `npm i -g ${spec}`;
   const agentArgs = f.agents ? ["--agents", f.agents.join(",")] : [];
   const repairArgs = ["setup", "--repair", "--yes", ...agentArgs, ...(f.json ? ["--json"] : []), ...(f.quiet ? ["--quiet"] : [])];
+  // #1600 D-1600-UPGRADE-NODE-1: Node first, as setup and doctor (D-NODE-OLD-1): npm would replace a working install
+  // whose repair then refuses on the same Node.
+  if (nodeTooOld(process.version)) { err(`context-mode: ${formatError("NODE_TOO_OLD", { v: process.version, file: process.execPath })}`); return EXIT_FAIL; }
   if (f.dryRun) { out(install); out(`context-mode ${repairArgs.join(" ")}`); return EXIT_OK; }
   if (!f.yes) {
     const p = ui.clack;
@@ -390,9 +401,26 @@ async function upgrade(ui: Ui): Promise<number> {
     err(`FAIL upgrade: ${cli} not found after ${install}. Fix: ${install}`);
     return EXIT_FAIL;
   }
+  // #1601 D-1601-UPGRADE-READBACK-1: read back what npm installed. A torn install fails its SHA256SUMS; on the running
+  // channel (no --tag) an older version than the one that ran (a lagging mirror) is a downgrade. Neither gets a repair.
+  const dir = path.dirname(cli);
+  try { verifySums(dir); } catch {
+    err(`FAIL upgrade: ${dir} does not match its SHA256SUMS after ${install}. Fix: ${install}`);
+    return EXIT_FAIL;
+  }
+  const had = ui.env.version;
+  const back = `npm i -g context-mode@${had}`;
+  const got = bundleVersion(dir) ?? "?";
+  if (f.tag === undefined && compareVersions(got, had) === -1) {
+    err(`FAIL upgrade: ${install} installed ${got}, older than the ${had} that ran. Fix: ${back}`);
+    return EXIT_FAIL;
+  }
+  progress(ui, `context-mode ${had} -> ${got}`); // #1600: the version replaced, for the way back
   progress(ui, `running context-mode ${repairArgs.join(" ")}`);
   const c = spawnSync(process.execPath, [cli, ...repairArgs], { env: ui.ctx.env, stdio: "inherit", windowsHide: true });
-  return c.status ?? (c.signal === "SIGINT" ? EXIT_SIGINT : EXIT_FAIL);
+  const code = c.status ?? (c.signal === "SIGINT" ? EXIT_SIGINT : EXIT_FAIL);
+  if (code !== EXIT_OK && code !== EXIT_SIGINT) err(`To go back to ${had}: ${back}`);
+  return code;
 }
 
 /** Entry for setup, doctor and upgrade. Returns the exit code; never throws. */

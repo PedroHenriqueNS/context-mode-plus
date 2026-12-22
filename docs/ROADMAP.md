@@ -20,12 +20,16 @@ Upstream 2.0 is a full rewrite. The fork took its tree and kept only what 2.x st
 | User rules as single source | `@context-mode-usage.md` in `~/.claude/CLAUDE.md` (no code) |
 | RTK section in doctor | Dropped |
 
+## Phase 2.1 — Upstream 2.2.23 — `2.2.23-plus.1` (2026-12-22)
+
+Merge of the tag `v2.2.23` (724 commits after `v2.1.7`). Every fork change above stays; upstream has no equivalent of the newest-first timeline. New places that got the fork's identity: the setup marketplace undo, `install.md`, `docs/install/omp.md`, the fetch User-Agent, the 1.x upgrade stop message, and the guards on `fixed-on-main.yml` and `ci-verified`. The 34 commits on upstream `main` after the tag were left for its next release.
+
 ## Phase 3 — Next
 
 | Item | Notes |
 |---|---|
-| Events journal retention (item 9) | 2.x prunes sources after 30 days and caps the DB at 500 MB, but never prunes the events journal; `ctx_purge` has no age option |
-| Merge cadence for upstream releases | Upstream shipped 2.1.0 → 2.1.7 in four days; merge each tag into a branch, rerun the gate, fix identity pins |
+| Events journal retention (item 9) | Still open in 2.2.23: sources are pruned after 30 days idle and capped in size, now also with a session open, but the events journal is never pruned; `ctx_purge` has no age option |
+| Merge cadence for upstream releases | Upstream shipped 27 releases between 2.1.7 and 2.2.23 (six weeks); merge a tag into a branch, rerun the gate, fix identity pins |
 | Narrower PreToolUse `mcp__` matcher (item 11) | Recheck against 2.x's matcher before porting |
 
 ## Deferred / not planned

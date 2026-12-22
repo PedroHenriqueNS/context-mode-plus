@@ -1,14 +1,19 @@
 // impl/03 §6, impl/05 §4, TECH-SPEC GP5 (proxy env, SSRF per hop), DECISIONS-r3 Q19, DECISIONS-r4 A8/A52/B57,
-// DEVIATIONS D-M2-T5-2. One path: resolve the connect target, check every address, connect to the
-// checked address (no second DNS lookup), follow redirects as new hops.
+// DEVIATIONS D-M2-T5-2, D-1403-PROXY-NOT-TARGET-1, D-SSRF-FAKEIP-1. One path: resolve the URL's own host and check every address on
+// every hop (with or without a proxy), connect to the checked address or to the proxy the environment names (no second
+// DNS lookup of the target), follow redirects as new hops.
+import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { lookup } from "node:dns/promises";
 import http from "node:http";
 import https from "node:https";
 import { BlockList, isIP } from "node:net";
 import type { Socket } from "node:net";
+import { join } from "node:path";
 import { connect as tlsConnect } from "node:tls";
-import { FETCH_MAX_HOPS } from "../contracts/constants.ts";
+import { D1_PACKAGE_FILE, FETCH_MAX_HOPS, FORK_REPO_SLUG } from "../contracts/constants.ts";
 import { CtxError } from "../contracts/errors.ts";
+import { ownBundleDir } from "../ops/bundle-dir.ts";
 
 // impl/03 §6 step 3 / "Constants used": fixed protocol data, not tunable, written inline.
 const PRIVATE_RANGES: ReadonlyArray<readonly [string, number, "ipv4" | "ipv6"]> = [
@@ -32,10 +37,123 @@ const PRIVATE_RANGES: ReadonlyArray<readonly [string, number, "ipv4" | "ipv6"]> 
 const BLOCKED = new BlockList();
 for (const [net, prefix, type] of PRIVATE_RANGES) BLOCKED.addSubnet(net, prefix, type);
 
+// D-SSRF-FAKEIP-1 (#1403): a Fake-IP DNS (Mihomo, OpenClash, Clash) answers every name with an address in the RFC 2544
+// pool. The guard learns this once per process: it resolves a random name under .invalid, which RFC 6761 says never
+// resolves. A normal resolver answers NXDOMAIN; only an answer inside the pool turns on the exemption, and it covers
+// DNS-resolved names in the pool only. IP literals and every other range stay blocked.
+const FAKE_IP_POOL = new BlockList();
+FAKE_IP_POOL.addSubnet("198.18.0.0", 15, "ipv4");
+const FAKE_IP_PROBE_TLD = ".invalid";
+const FAKE_IP_PROBE_BYTES = 8;
+const FAKE_IP_PROBE_MS = 1500;
+let fakeIpProbe: Promise<boolean> | undefined;
+
+function inFakeIpPool(address: string): boolean {
+  return isIP(address) === 4 && FAKE_IP_POOL.check(address, "ipv4");
+}
+
+// One shared probe per process, started only when a name resolves into the pool. A timeout or an error is "no".
+function fakeIpResolver(): Promise<boolean> {
+  fakeIpProbe ??= new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => resolve(false), FAKE_IP_PROBE_MS);
+    timer.unref();
+    lookup(randomBytes(FAKE_IP_PROBE_BYTES).toString("hex") + FAKE_IP_PROBE_TLD, { all: true }).then(
+      (addrs) => resolve(addrs.length > 0 && addrs.every((a) => inFakeIpPool(a.address))),
+      () => resolve(false),
+    ).finally(() => clearTimeout(timer));
+  });
+  return fakeIpProbe;
+}
+
 // RFC 9110 status classes (fixed protocol data, D-M2-T5-2).
 const STATUS_OK_FIRST = 200;
 const STATUS_OK_END = 300;
 const STATUS_REDIRECT: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
+
+// D-1380-FETCH-UA-1 (#1380): every request names itself, as v1's undici fetch did (user-agent and accept). Some
+// hosts (en.wikipedia.org) answer 403 to a request with no user-agent. The version comes once from the bundle's
+// package.json; the dev tree has none, so it is "dev".
+const UA_HOME = `https://github.com/${FORK_REPO_SLUG}`; // context-mode-plus: a site owner reaches the fork, not upstream
+const UA_DEV_VERSION = "dev";
+let namedHeaders: Readonly<Record<string, string>> | undefined;
+function baseHeaders(): Readonly<Record<string, string>> {
+  if (namedHeaders === undefined) {
+    let version = UA_DEV_VERSION;
+    try {
+      const v: unknown = JSON.parse(readFileSync(join(ownBundleDir(), D1_PACKAGE_FILE), "utf8")).version;
+      if (typeof v === "string" && v !== "") version = v;
+    } catch {
+      // no package.json next to the bundle: the dev tree
+    }
+    namedHeaders = Object.freeze({ "user-agent": "context-mode/" + version + " (+" + UA_HOME + ")", accept: "*/*", "accept-encoding": ACCEPT_ENCODING });
+  }
+  return namedHeaders;
+}
+
+// #1603 D-1603-FETCH-ENCODING-1: the codings the fetcher decodes (RFC 9110 section 8.4), named in accept-encoding. A body
+// is decoded by its content-encoding before it is returned; a coding outside this list fails the fetch. The decoded size
+// is capped, so a small compressed body cannot grow without bound.
+const ACCEPT_ENCODING = "gzip, deflate, br";
+const FETCH_DECODED_MAX_BYTES = 64 * 1024 * 1024;
+const DEFLATE_ZLIB_CMF = 0x78; // RFC 1950: a zlib stream starts with CMF 0x78 (deflate, 32K window); else raw deflate
+function decodeOne(body: Buffer, coding: string): Buffer {
+  // node:zlib only when a body is encoded: a static import costs every server start about 2 ms.
+  const { brotliDecompressSync, gunzipSync, inflateRawSync, inflateSync } = process.getBuiltinModule("node:zlib") as typeof import("node:zlib");
+  const cap = { maxOutputLength: FETCH_DECODED_MAX_BYTES };
+  if (coding === "gzip" || coding === "x-gzip") return gunzipSync(body, cap);
+  if (coding === "deflate") return body[0] === DEFLATE_ZLIB_CMF ? inflateSync(body, cap) : inflateRawSync(body, cap);
+  if (coding === "br") return brotliDecompressSync(body, cap);
+  throw fail("content-encoding " + coding);
+}
+/** The body as the origin sent it, with each content-encoding undone, last applied first. identity is no coding. */
+function decodeBody(body: Buffer, header: string | undefined): Buffer {
+  if (header === undefined) return body;
+  const codings = header.split(",").map((c) => c.trim().toLowerCase()).filter((c) => c !== "" && c !== "identity");
+  let out = body;
+  try {
+    for (let i = codings.length - 1; i >= 0; i -= 1) out = decodeOne(out, codings[i]);
+  } catch (err) {
+    throw err instanceof CtxError ? err : fail(causeCode(err));
+  }
+  return out;
+}
+
+// #1602 D-1602-FETCH-CHARSET-1: the text of a fetched body by the charset it declares: the content-type parameter, else
+// (html) a <meta charset> or http-equiv content charset in the first 1024 bytes (the HTML prescan window). UTF-8, no
+// charset or a label TextDecoder does not know is read as UTF-8, as before.
+const META_PRESCAN_BYTES = 1024;
+const CHARSET_PARAM = "charset=";
+const UTF8_LABELS: ReadonlySet<string> = new Set(["utf-8", "utf8", "unicode-1-1-utf-8"]);
+const LABEL_END = new Set(['"', "'", ";", ">", "/", " ", "\t", "\n", "\r", "\f"]);
+function charsetAfter(text: string, at: number): string {
+  let i = at;
+  while (i < text.length && (text[i] === '"' || text[i] === "'" || text[i] === " ")) i += 1;
+  let j = i;
+  while (j < text.length && !LABEL_END.has(text[j])) j += 1;
+  return text.slice(i, j);
+}
+function headerCharset(contentType: string): string {
+  const lower = contentType.toLowerCase();
+  const at = lower.indexOf(CHARSET_PARAM);
+  return at < 0 ? "" : charsetAfter(lower, at + CHARSET_PARAM.length);
+}
+function metaCharset(body: Buffer): string {
+  const head = body.subarray(0, META_PRESCAN_BYTES).toString("latin1").toLowerCase();
+  for (let at = head.indexOf("<meta"); at >= 0; at = head.indexOf("<meta", at + 1)) {
+    const end = head.indexOf(">", at);
+    const tag = head.slice(at, end < 0 ? head.length : end);
+    const c = tag.indexOf(CHARSET_PARAM);
+    if (c >= 0) return charsetAfter(tag, c + CHARSET_PARAM.length);
+  }
+  return "";
+}
+export function bodyText(body: Buffer, contentType: string, html: boolean): string {
+  const label = headerCharset(contentType) || (html ? metaCharset(body) : "");
+  if (label === "" || UTF8_LABELS.has(label)) return body.toString("utf8");
+  let decoder: TextDecoder;
+  try { decoder = new TextDecoder(label); } catch { return body.toString("utf8"); } // a label the WHATWG list does not know
+  return decoder.encoding === "utf-8" ? body.toString("utf8") : decoder.decode(body);
+}
 
 type Target = { host: string; port: number; address: string };
 type Proxy = { url: URL; auth: string | undefined };
@@ -80,18 +198,54 @@ function envValue(upper: string): string | undefined {
   return v === undefined || v.trim() === "" ? undefined : v.trim();
 }
 
-// Step 1: per-scheme proxy env, upper case first; NO_PROXY exact host or "."-suffix match.
+// #1518 D-1518-NO-PROXY-1: a CIDR entry (a.b.c.d/n, v6/n) holds an IP literal host of the same family in its range.
+function inCidr(host: string, family: number, net: string, bits: string): boolean {
+  if (isIP(net) !== family || bits === "" || ![...bits].every((c) => c >= "0" && c <= "9")) return false;
+  const type = family === 4 ? "ipv4" : "ipv6";
+  const range = new BlockList();
+  try { range.addSubnet(net, Number(bits), type); } catch { return false; }
+  return range.check(host, type);
+}
+
+// #1518 D-1518-NO-PROXY-1: one NO_PROXY entry split into host and optional port: "host:port", "[v6]:port", or a bare v6.
+function entryHostPort(entry: string): { name: string; port?: string } {
+  if (entry.startsWith("[")) {
+    const close = entry.indexOf("]");
+    const rest = close < 0 ? "" : entry.slice(close + 1);
+    return { name: entry.slice(1, close < 0 ? undefined : close), ...(rest.startsWith(":") ? { port: rest.slice(1) } : {}) };
+  }
+  const colon = entry.indexOf(":");
+  return colon >= 0 && colon === entry.lastIndexOf(":") ? { name: entry.slice(0, colon), port: entry.slice(colon + 1) } : { name: entry };
+}
+
+// Step 1 (#1518 D-1518-NO-PROXY-1): NO_PROXY in the forms curl and Node read: "*" is every host; "host", ".host" and
+// "*.host" are that host and its subdomains; "host:port" is that host on that port only; a CIDR entry is an IP literal
+// host in that range. The SSRF check runs on the direct path as on every hop.
+function noProxy(u: URL): boolean {
+  const host = bare(u.hostname).toLowerCase();
+  const family = isIP(host);
+  const port = (): number => (u.port === "" ? defaultPort(u.protocol) : Number(u.port));
+  for (const item of (envValue("NO_PROXY") ?? "").split(",")) {
+    const entry = item.trim().toLowerCase();
+    if (entry === "*") return true;
+    const slash = entry.indexOf("/");
+    if (slash >= 0) {
+      if (family !== 0 && inCidr(host, family, entry.slice(0, slash), entry.slice(slash + 1))) return true;
+      continue;
+    }
+    const at = entryHostPort(entry);
+    const name = at.name.startsWith("*.") ? at.name.slice(2) : at.name.startsWith(".") ? at.name.slice(1) : at.name;
+    if (name === "" || (host !== name && !host.endsWith("." + name))) continue;
+    if (at.port === undefined || Number(at.port) === port()) return true;
+  }
+  return false;
+}
+
+// Step 1: per-scheme proxy env, upper case first; an http:// or https:// proxy (https: TLS to the proxy, #1518).
 function pickProxy(u: URL): Proxy | undefined {
   const raw = envValue(u.protocol === "https:" ? "HTTPS_PROXY" : "HTTP_PROXY");
-  if (raw === undefined) return undefined;
-  const host = bare(u.hostname).toLowerCase();
-  for (const item of (envValue("NO_PROXY") ?? "").split(",")) {
-    let entry = item.trim().toLowerCase();
-    if (entry.startsWith(".")) entry = entry.slice(1);
-    if (entry !== "" && (host === entry || host.endsWith("." + entry))) return undefined;
-  }
+  if (raw === undefined || noProxy(u)) return undefined;
   const p = parseUrl(raw.includes("://") ? raw : "http://" + raw);
-  if (p.protocol !== "http:") throw fail("ERR_INVALID_PROTOCOL");
   const auth = p.username === "" ? undefined
     : "Basic " + Buffer.from(decodeURIComponent(p.username) + ":" + decodeURIComponent(p.password)).toString("base64");
   return { url: p, auth };
@@ -141,9 +295,19 @@ function checkAddress(hostname: string, address: string): void {
   }
 }
 
-// Steps 2-3: resolve in this process, reject if any address is private; return the checked address.
-async function resolveTarget(u: URL, signal: AbortSignal): Promise<Target> {
-  const host = bare(u.hostname);
+// Step 3 for a name: every address must pass; an address in the Fake-IP pool passes only behind a Fake-IP resolver.
+async function checkResolved(host: string, addrs: { address: string }[], signal: AbortSignal): Promise<void> {
+  const pooled = isIP(host) === 0 ? addrs.filter((a) => inFakeIpPool(a.address)) : [];
+  for (const a of addrs) if (!pooled.includes(a)) checkAddress(host, a.address);
+  if (pooled.length === 0) return;
+  const fakeIp = await fakeIpResolver();
+  if (signal.aborted) throw fail("ABORT_ERR");
+  if (!fakeIp) checkAddress(host, (pooled[0] as { address: string }).address);
+}
+
+// Steps 2-3: resolve in this process; for the URL's own host, reject if any address is private. The proxy the
+// environment names is where the socket goes, not a target the model chose (#1403), so it is resolved unchecked.
+async function lookupAll(host: string, signal: AbortSignal): Promise<{ address: string }[]> {
   let addrs: { address: string }[];
   try {
     addrs = await lookup(host, { all: true });
@@ -152,8 +316,30 @@ async function resolveTarget(u: URL, signal: AbortSignal): Promise<Target> {
   }
   if (signal.aborted) throw fail("ABORT_ERR");
   if (addrs.length === 0) throw fail("ENOTFOUND");
-  for (const a of addrs) checkAddress(host, a.address);
+  return addrs;
+}
+
+async function resolveTarget(u: URL, signal: AbortSignal, checked: boolean): Promise<Target> {
+  const host = bare(u.hostname);
+  const addrs = await lookupAll(host, signal);
+  if (checked) await checkResolved(host, addrs, signal);
   return { host, port: u.port === "" ? defaultPort(u.protocol) : Number(u.port), address: addrs[0].address };
+}
+
+// D-1403-PROXY-NOT-TARGET-1: through a proxy, the target is still checked on every hop. An IP literal and a name that
+// resolves here are checked on every address; a name only the proxy can resolve (a proxy-only network) goes to the
+// proxy, as D-M2-T5-2 had it.
+async function checkProxiedTarget(u: URL, signal: AbortSignal): Promise<void> {
+  const host = bare(u.hostname);
+  if (isIP(host) !== 0) return checkAddress(host, host);
+  let addrs: { address: string }[];
+  try {
+    addrs = await lookupAll(host, signal);
+  } catch (err) {
+    if (signal.aborted) throw err;
+    return;
+  }
+  await checkResolved(host, addrs, signal);
 }
 
 function tlsName(host: string): string | undefined {
@@ -169,18 +355,22 @@ function request(u: URL, conn: Target, proxy: Proxy | undefined, signal: AbortSi
     const onErr = (err: unknown) => reject(fail(causeCode(err)));
     if (proxy === undefined) {
       const mod = u.protocol === "https:" ? https : http;
-      const req = mod.request({ host: conn.address, port, path, signal, servername: tlsName(host), headers: { host: u.host } });
+      const req = mod.request({ host: conn.address, port, path, signal, servername: tlsName(host), headers: { ...baseHeaders(), host: u.host } });
       req.on("response", resolve).on("error", onErr).end();
       return;
     }
-    const proxyHeaders: Record<string, string> = proxy.auth === undefined ? {} : { "proxy-authorization": proxy.auth };
+    const proxyHeaders: Record<string, string> = proxy.auth === undefined ? { ...baseHeaders() }
+      : { ...baseHeaders(), "proxy-authorization": proxy.auth };
+    // #1518 D-1518-HTTPS-PROXY-1: an https:// proxy is reached over TLS, checked against the proxy's own name.
+    const toProxy = proxy.url.protocol === "https:" ? https : http;
+    const proxyTls = proxy.url.protocol === "https:" ? { servername: tlsName(bare(proxy.url.hostname)) } : {};
     if (u.protocol === "http:") {
-      const req = http.request({ host: conn.address, port: conn.port, path: u.href, signal, headers: { host: u.host, ...proxyHeaders } });
+      const req = toProxy.request({ host: conn.address, port: conn.port, path: u.href, signal, ...proxyTls, headers: { host: u.host, ...proxyHeaders } });
       req.on("response", resolve).on("error", onErr).end();
       return;
     }
     const authority = (isIP(host) === 6 ? "[" + host + "]" : host) + ":" + port;
-    const tunnel = http.request({ host: conn.address, port: conn.port, method: "CONNECT", path: authority, signal, headers: { host: authority, ...proxyHeaders } });
+    const tunnel = toProxy.request({ host: conn.address, port: conn.port, method: "CONNECT", path: authority, signal, ...proxyTls, headers: { host: authority, ...proxyHeaders } });
     tunnel.on("error", onErr);
     tunnel.on("connect", (res: http.IncomingMessage, socket: Socket) => {
       if (res.statusCode !== STATUS_OK_FIRST) {
@@ -189,7 +379,7 @@ function request(u: URL, conn: Target, proxy: Proxy | undefined, signal: AbortSi
         return;
       }
       const req = https.request({
-        host, port, path, signal, headers: { host: u.host },
+        host, port, path, signal, headers: { ...baseHeaders(), host: u.host },
         createConnection: () => tlsConnect({ socket, host, servername: tlsName(host) }),
       });
       req.on("response", resolve).on("error", onErr).end();
@@ -213,10 +403,10 @@ export async function safeFetch(url: string, signal: AbortSignal): Promise<{ bod
   for (let hop = 0; ; hop += 1) {
     if (signal.aborted) throw fail("ABORT_ERR");
     const proxy = pickProxy(current);
-    // D-M2-T5-2: through a proxy the proxy resolves the origin name; an IP-literal origin is still checked here.
-    const origin = bare(current.hostname);
-    if (proxy !== undefined && isIP(origin) !== 0) checkAddress(origin, origin);
-    const conn = await resolveTarget(proxy === undefined ? current : proxy.url, signal);
+    // D-1403-PROXY-NOT-TARGET-1: the target is checked on every hop; a private proxy from env (a Docker sandbox, a
+    // corporate proxy) is where the socket goes and carries public targets only.
+    if (proxy !== undefined) await checkProxiedTarget(current, signal);
+    const conn = await resolveTarget(proxy === undefined ? current : proxy.url, signal, proxy === undefined);
     const res = await request(current, conn, proxy, signal);
     const status = res.statusCode ?? 0;
     const location = res.headers.location;
@@ -229,14 +419,17 @@ export async function safeFetch(url: string, signal: AbortSignal): Promise<{ bod
       } catch (err) {
         throw fail(causeCode(err));
       }
+      // D-1462-REDIRECT-DOWNGRADE-1: once a hop is https, every later hop stays https (no plain-text downgrade).
+      if (current.protocol === "https:" && next.protocol !== "https:") throw fail("ERR_REDIRECT_DOWNGRADE");
       current = parseUrl(next.href);
       continue;
     }
     if (status < STATUS_OK_FIRST || status >= STATUS_OK_END) {
       res.resume();
-      throw fail(status);
+      // D-1380-FETCH-UA-1: name the host that refused, so the user knows which hop failed.
+      throw fail(status + " from " + bare(current.hostname));
     }
-    const body = await readBody(res);
+    const body = decodeBody(await readBody(res), res.headers["content-encoding"]);
     // finalUrl labels the indexed source and is echoed in replies: never carry userinfo (a secret).
     const shown = new URL(current.href);
     shown.username = "";

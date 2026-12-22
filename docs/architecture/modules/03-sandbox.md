@@ -79,12 +79,12 @@ Absolute path to the interpreter binary, or `null` if none is found on PATH.
    - `"javascript"` / `"typescript"` → `["node", "node.exe"]`.
    - `"python"` → on Windows: `["python.exe", "py.exe"]`. On POSIX: `["python3", "python"]`.
    - any other `lang` → `[lang, lang + ".exe"]` on Windows, `[lang]` on POSIX.
-2. Read `PATH` from `process.env.PATH` (the parent's PATH — PRD §9: "PATH = the parent's PATH"). Split on `path.delimiter` (`:` POSIX, `;` Windows).
+2. Read `PATH` from `process.env.PATH` (the parent's PATH — PRD §9: "PATH = the parent's PATH"). Split on `path.delimiter` (`:` POSIX, `;` Windows). On Windows the `PATH` and `PATHEXT` keys are read without case (`Path` from PowerShell or cmd under a Bun host, #1371, DEVIATIONS D-1371-PATH-CASE-1); POSIX reads the exact key.
 3. On Windows, also split `process.env.PATHEXT` (fallback `.COM;.EXE;.BAT;.CMD`) for the case where a candidate name in step 1 has no extension; try each `candidate + ext` in `PATHEXT` order inside each PATH directory before moving to the next PATH directory.
 4. For each PATH directory, for each candidate name (in the step-1 order), build the full path and check existence with a sync stat call. Do this **lazily**: only when `findRuntime` is actually called for that `lang` — never at server boot (PRD §9: "found by PATH lookup … lazily on first use, never at boot"; 00 rule list P5: "no boot probes").
 5. On POSIX, a file found in step 4 must also pass an executable-bit check (`fs.accessSync(p, fs.constants.X_OK)`) before being accepted; a `#!/bin/sh`-shim script with the exec bit set is accepted as-is (PRD §9: "including `#!/bin/sh` shims") — do not read or parse the shebang line, the OS exec call handles it.
 6. Return the first candidate that passes; if no PATH directory yields a match for any candidate, return `null`.
-7. No caching across calls: PATH can change between calls (e.g. a test sets a different `PATH` per case); re-walk PATH every call. (This trades a few µs of stat calls for correctness; cold start is still < `COLD_START_MS` because this only runs on first actual exec, never at boot — step 4.)
+7. No caching across calls: PATH can change between calls (e.g. a test sets a different `PATH` per case); re-walk PATH every call. (This trades a few µs of stat calls for correctness; cold start is still < `COLD_START_MS` because this only runs on first actual exec, never at boot — step 4.) DEVIATIONS D-1543-ALIAS-1: when the walk finds no runnable candidate and no shim, the first unreadable candidate in a `WindowsApps` folder (a Microsoft Store app execution alias) whose `<alias> --version` exits 0 is returned; `src/core/sandbox/app-alias.ts` runs that check and keeps its answer per alias file and its lstat (mtime, size). The Store installer stub exits 9009 and stays a miss.
 
 ### 2a. Windows Git Bash resolution
 
@@ -93,7 +93,7 @@ Absolute path to the interpreter binary, or `null` if none is found on PATH.
 
 ### Error cases
 
-None inside `findRuntime` — absence is a valid `null` return, not a thrown error. The caller (`src/core/tools/execute.ts`, outside this module) turns a `null` into the `NO_RUNTIME` error text.
+None inside `findRuntime` — absence is a valid `null` return, not a thrown error. A PATH candidate whose stat fails for any reason (EACCES on the Windows Store app alias, EPERM, UNKNOWN, ELOOP) is skipped like an absent one (DEVIATIONS D-1373-STAT-1); `lookupRuntime` also returns those paths so doctor D11 can name them. A working app execution alias among them is the runtime (D-1543-ALIAS-1). The caller (`src/core/tools/execute.ts`, outside this module) turns a `null` into the `NO_RUNTIME` error text.
 
 ### Constants used
 
@@ -205,7 +205,7 @@ export function runProcess(
 - `o.env`: output of `buildChildEnv()` — this function does not call `buildChildEnv` itself, so the same built env can be reused across a batch (`ctx_batch`) without rebuilding per call.
 - `o.signal`: an `AbortSignal` that fires on cancel (e.g. the client disconnects, or `ctx_batch`'s own handler aborts a sibling call).
 - `o.timeoutMs`: caller passes `EXEC_TIMEOUT_MS` (`600000`) unless a shorter override should apply — this module does not clamp or default the value; that policy lives in `tools-exec/execute.ts` (00 §4 cross-module table assigns timeout policy to the tool handler, not to `spawn.ts`, so `spawn.ts` stays a pure mechanism).
-- `o.stdin`: optional string written to the child's stdin then closed; omitted ⇒ stdin is closed immediately with no bytes written.
+- `o.stdin`: optional string written to the child's stdin (a pipe) then closed; omitted ⇒ the child's stdin is the null device (`stdio[0] = "ignore"`, D-1577-STDIN-NULL-1): a read ends at once, and a tool that reads a readable stdin when given no path (rg) searches its working directory as in a terminal.
 
 ### Output
 
@@ -219,7 +219,7 @@ A promise that resolves (never rejects — see Error cases) to:
 1. Spawn the child with Node's `child_process.spawn(argv[0], argv.slice(1), { cwd: o.cwd, env: o.env, stdio: ["pipe", "pipe", "pipe"], shell: false, detached: process.platform !== "win32" })`.
    - `shell: false` always (00 rule list, PRD §9, GP4: "always spawns the interpreter binary directly … no git Bash / PowerShell / cmd shell choice").
    - `detached: true` on POSIX makes the child its own process-group leader, so `child.pid` is a valid group id for `killTree`'s negative-PID signal (step 1a of §4). On Windows `detached` is left `false` — Windows process groups are not POSIX groups and `killTree`'s Windows branch (`taskkill /T`) already walks the whole descendant tree by PID, not by group.
-2. If `o.stdin !== undefined`, write it to `child.stdin` then call `child.stdin.end()`; if `o.stdin === undefined`, call `child.stdin.end()` immediately with no write.
+2. If `o.stdin !== undefined`, write it to `child.stdin` then call `child.stdin.end()`; if `o.stdin === undefined`, the child has no stdin pipe (null device, D-1577-STDIN-NULL-1).
 3. Collect `stdout`/`stderr` by pushing each `"data"` chunk into two arrays of `Buffer`; concatenate with `Buffer.concat` once the process ends (step 6). Do not cap or decode here — raw bytes only.
 4. Start a timer for `o.timeoutMs`. On fire: set a local flag `killedBy = "timeout"`, call `killTree(child.pid)`.
 5. Register an `"abort"` listener on `o.signal`. On fire (and `killedBy` not already set): set `killedBy = "cancel"`, call `killTree(child.pid)`, clear the timeout timer from step 4.
@@ -263,11 +263,12 @@ export function safeFetch(url: string, signal: AbortSignal): Promise<{ body: Buf
 
 ### Steps
 
-1. Read proxy env in this priority order (per-scheme): for an `https:` URL, `HTTPS_PROXY` then `https_proxy`; for an `http:` URL, `HTTP_PROXY` then `http_proxy`. Read `NO_PROXY`/`no_proxy` as a comma-separated host list; if `url`'s host matches an entry (exact host or `.`-suffix match), no proxy is used for this call (PRD §9: "proxy env … is honoured").
+1. Read proxy env in this priority order (per-scheme): for an `https:` URL, `HTTPS_PROXY` then `https_proxy`; for an `http:` URL, `HTTP_PROXY` then `http_proxy`. Read `NO_PROXY`/`no_proxy` as a comma-separated host list; if `url`'s host matches an entry, no proxy is used for this call (PRD §9: "proxy env … is honoured"). The entry forms are the ones curl and Node read (#1518, D-1518-NO-PROXY-1): `*` matches every host; `host`, `.host` and `*.host` match that host and its subdomains; `host:port` (and `[v6]:port`) matches that host on that port only; a CIDR entry (`a.b.c.d/n`, `v6/n`) matches an IP literal host in that range. The proxy URL is `http://` or `https://` (TLS to the proxy, D-1518-HTTPS-PROXY-1).
 2. Resolve the **target that will actually be connected to** for this hop: the proxy host:port if step 1 selected one, otherwise `url`'s own host. DNS-resolve that target's hostname to its IP addresses now, in this function, in the same process as the fetch — never as a separate pre-check in a different process or an earlier call (TECH-SPEC GP5 row: "the SSRF check runs on the resolved proxy target, in the same process as the fetch, after proxy env vars are applied, never as a separate parent pre-check", closing v1 #476's gap).
 3. Reject (see Error cases) if any resolved address is private/loopback/link-local/unspecified per standard ranges (`127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `::1`, `fc00::/7`, `fe80::/10`, `0.0.0.0`) — this is decision Q19's SSRF check, run on the resolved target per PRD §9.
+   - D-SSRF-FAKEIP-1 (#1403): a DNS-resolved name whose address is in `198.18.0.0/15` passes only behind a Fake-IP resolver. Once per process, on the first such address, the fetch resolves a random name under `.invalid` (RFC 6761); only an answer inside `198.18.0.0/15` within 1500 ms marks the resolver as Fake-IP. IP literals in that range and all other ranges stay blocked on every hop.
 4. Issue the HTTP(S) request with Node's `fetch()`, passing `signal`, and if step 1 selected a proxy, dispatch through it (Node's `fetch` needs an explicit proxy-aware dispatcher here — not a bare `fetch(url)` — because Node does not read `HTTP_PROXY` env itself).
-5. On a redirect response (3xx with `Location`), repeat steps 1–4 for the new URL **as a new hop** — i.e. re-resolve and re-check SSRF for every hop, not just the first (PRD §9: "SSRF check running on the resolved target … per hop"). Cap redirect-following at 5 hops; exceeding it is a `FETCH_FAILED` error (step below).
+5. On a redirect response (3xx with `Location`), repeat steps 1–4 for the new URL **as a new hop** — i.e. re-resolve and re-check SSRF for every hop, not just the first (PRD §9: "SSRF check running on the resolved target … per hop"). Cap redirect-following at 5 hops; exceeding it is a `FETCH_FAILED` error (step below). Once a hop is `https:`, every later hop must stay `https:`: a redirect to `http:` is a `FETCH_FAILED` error with code `ERR_REDIRECT_DOWNGRADE`, raised before the new hop is resolved or requested (D-1462-REDIRECT-DOWNGRADE-1). `http:` to `https:` and `https:` to `https:` are followed.
 6. On the final non-redirect response, read the full body into a `Buffer`, read `Content-Type` (default `""`), and return `{ body, contentType, finalUrl: <URL of the final hop> }`.
 
 ### Error cases

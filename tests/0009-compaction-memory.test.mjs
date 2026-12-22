@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { closeDb, openDb } from "../src/core/store/db.ts";
 import { appendEvent, canonicalKey } from "../src/core/journal/append.ts";
-import { readEventBySeq, readSessionEvents } from "../src/core/journal/read.ts";
+import { readEventBySeq, readRecallRows, readSessionEvents, readStateRows } from "../src/core/journal/read.ts";
 import { buildCandidates } from "../src/core/compaction/candidates.ts";
 import { DECAY_X1000, MAX_CANDIDATES, OUTPUT_CAP, POINTER_MIN, RECALL_BUDGET_BYTES, RECALL_CLOSE_TAG, RECALL_MIN_SCORE, RECALL_OPEN_TAG, RESUME_CAP, RESUME_EMPTY_LINE, RESUME_NO_ROW_LINE, RESUME_NO_SESSION_LINE, RESUME_UNKNOWN_FIELD_LINE, STATE_BUDGET, WEIGHT } from "../src/core/contracts/constants.ts";
 import * as C from "../src/core/contracts/constants.ts";
@@ -22,8 +22,11 @@ import { ctxResume } from "../src/core/tools/resume.ts";
 import { pickRecall, recallLine } from "../src/core/compaction/recall.ts";
 import { ctxSearch } from "../src/core/tools/search.ts";
 import { ctxIndex } from "../src/core/tools/index.ts";
-import { ftsInsert } from "../src/core/store/fts.ts";
+import { ftsInsert, insertUnits, queryUnits } from "../src/core/store/fts.ts";
 import { indexText } from "../src/core/index/text.ts";
+import { createHash } from "node:crypto";
+import { getAdapter } from "../src/adapters/table.ts";
+import { pairMs, spin } from "./_lib/timing.mjs";
 
 describe("ADR-0009 section 1: journal, ported v1 session-journal cases", { concurrency: CONC }, () => {
   // [W1-session-journal] Ported from tests/session/{extract-git-commit,parse-git-invocation}.test.ts.
@@ -350,6 +353,18 @@ describe("ADR-0009 section 2: candidates", { concurrency: CONC }, () => {
       ...out.indexedSources.map((r) => r.seq),
     ];
     assert.ok(!others.includes(1) && !others.includes(3) && !others.includes(4));
+  });
+
+  test("[M4] candidates/body-with-leading-blank-lines-uses-first-line-with-text (#1400)", () => {
+    const rows = [
+      row({ seq: 1, kind: "prompt", turn: 1, body: "\r\n\r\nfirst ask\nmore" }),
+      row({ seq: 2, kind: "decision", key: "Q", body: "\n\nA: yes\nref: #1" }),
+      row({ seq: 3, kind: "prompt", turn: 2, body: "\n\nrun the tests" }),
+    ];
+    const out = buildCandidates(rows, "s1");
+    assert.equal(out.lastRequest.text, "now: run the tests");
+    assert.deepEqual(out.earlierRequests.map((c) => c.text), ["asked #1: first ask"]);
+    assert.deepEqual(out.decisions.map((c) => c.text), ["decided #2: A: yes"]);
   });
 
   test("[M4] candidates/section-capped-at-85", () => {
@@ -811,6 +826,23 @@ describe("ADR-0009 section 6: ctx_resume delivery", { concurrency: CONC }, () =>
     assert.deepEqual([out.isError, out.text], [true, RESUME_NO_SESSION_LINE]);
   }));
 
+  // #1353 (D-1353-RESUME-BLANK-1): JSON-schema clients send session:"" for the optional field.
+  // A blank session counts as absent and falls back to the caller's session.
+  test("[M4] resume/blank-session-falls-back", () => withRoot(async (root) => {
+    const ctx = ctxFor(root);
+    const [seq] = await add(ctx, [["s1", { body: "hello", turn: 1 }], ["s1", { body: "second", turn: 1 }]]);
+    const bare = await ctxResume.handler({}, ctx);
+    assert.equal(bare.isError, false, bare.text);
+    for (const blank of ["", "   "]) {
+      const out = await ctxResume.handler({ session: blank }, ctx);
+      assert.deepEqual([out.isError, out.text], [false, bare.text], JSON.stringify(blank));
+      const one = await ctxResume.handler({ session: blank, seq }, ctx);
+      assert.deepEqual([one.isError, one.text], [false, "hello"], JSON.stringify(blank));
+    }
+    const none = await ctxResume.handler({ session: "" }, ctxFor(root, ""));
+    assert.deepEqual([none.isError, none.text], [true, RESUME_NO_SESSION_LINE]);
+  }));
+
   test("[M4] resume/fresh-session: no rows -> the empty line, not an error", () => withRoot(async (root) => {
     const ctx = ctxFor(root);
     await add(ctx, [["other", { body: "foreign" }]]);
@@ -1051,6 +1083,492 @@ describe("ADR-0009 section 7: memory recall", { concurrency: CONC }, () => {
     const a = pickRecall(journal(), p, new Set()).text;
     for (let i = 0; i < 5; i++) assert.equal(pickRecall(journal(), p, new Set()).text, a);
   });
+
+  // #1401 follow-up (@ryanleecode, systemfsoftware/context-mode#4): one project store holds the line units of every
+  // session. The recall query (hook recall after a compaction, ctx_resume) ranks this session's units only, so its
+  // cost follows this session, not the whole store: 40 other sessions with 1000 units each that share the asked words
+  // keep the cost near the cost with this session alone, and this session's answer stays the same, every unit kept.
+  test("#1401 recall/session-scoped-units: the unit query cost follows this session, not the other sessions' units", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-units-scope-"));
+    const key = "u".repeat(16);
+    const project = { projectKey: key, projectDir: join(root, "projects", key), dbPath: join(root, "projects", key, "context.db"), worktree: root, agent: "claude-code" };
+    const db = await openDb(project);
+    try {
+      const PLANTED = "walrusbeam deploy rolled back after 41 health check failures on canary-3";
+      const line = (i) => "step " + i + " of the release pipeline finished in " + (i % 17) + " s on runner " + (i % 5);
+      const store = (sid, label, n, planted) => {
+        const units = Array.from({ length: n }, (_, i) => ({ ord: i, body: planted !== undefined && i === 7 ? planted : line(i) }));
+        const { sourceId } = indexText(db, project, sid, label, units.map((u) => u.body).join("\n"), "text");
+        insertUnits(db, sourceId, sid, units);
+        return sourceId;
+      };
+      const ASK = "why did the walrusbeam deploy roll back on the release pipeline runner";
+      const median = (f) => {
+        const t = [];
+        for (let i = 0; i < 15; i++) { const a = performance.now(); f(); t.push(performance.now() - a); }
+        return t.sort((a, b) => a - b)[7];
+      };
+      const mine = store("mine", "Bash:cat deploy.log#toolu_1", 200, PLANTED);
+      const before = queryUnits(db, "mine", ASK, 64);
+      const alone = median(() => queryUnits(db, "mine", ASK, 64));
+      for (let k = 0; k < 40; k++) store("other" + k, "Bash:cat other" + k + ".log#toolu_o" + k, 1000);
+      const after = queryUnits(db, "mine", ASK, 64);
+      const noUnits = median(() => queryUnits(db, "nobody", ASK, 64));
+      // The store-wide form (2.2.2): MATCH over every session's units, then the session filter on each match.
+      const match = ASK.split(" ").filter((w) => !["did", "the", "on"].includes(w)).map((w) => '"' + w + '"*').join(" OR "); // ASK minus its stopwords
+      const storeWideSql = "SELECT u.source_id AS sourceId, u.ord AS ord, -bm25(line_units) AS score FROM line_units u JOIN sources s ON s.id = u.source_id " +
+        "WHERE line_units MATCH ? AND u.session_id = ? ORDER BY bm25(line_units) LIMIT 64";
+      // D-CI-TIMING-PAIR-1: the two forms alternate and each gives its lowest call, so a runner burst lands on both.
+      const { a: withOthers, b: storeWide } = pairMs(() => queryUnits(db, "mine", ASK, 64), () => db.raw.prepare(storeWideSql).all(match, "mine"), 15);
+      // Recall quality holds: the asked-for line is first, the result is full, holds only this session's units, and is
+      // the store-wide result row for row (bm25 keeps its whole-table statistics).
+      assert.equal(after[0].body, PLANTED);
+      assert.equal(after.length, before.length);
+      assert.equal(after.length, 64);
+      assert.ok(after.every((u) => u.sourceId === mine), "only this session's units");
+      assert.deepEqual(after.map((u) => [u.sourceId, u.ord]), db.raw.prepare(storeWideSql).all(match, "mine").map((r) => [r.sourceId, r.ord]));
+      assert.deepEqual(queryUnits(db, "nobody", ASK, 64), []);
+      // The other sessions' units outside this session's rowid span are not read, so the cost stays well under the store-wide
+      // cost. D-1401-UNITS-BOUND-1: CI runners measured 0.52-0.58 of store-wide (ubuntu and macOS, node 24 and 26), a laptop
+      // about 0.45; the bound is 0.7 so runner load does not fail a correct build, and a store-wide scan (1.0) still fails.
+      // (Prefix terms and bm25 statistics still read the term lists of the whole table, so not the cost alone.)
+      assert.ok(withOthers < storeWide * 0.7, `this session: ${withOthers.toFixed(2)} ms with 40000 other units, store-wide ${storeWide.toFixed(2)} ms, ${alone.toFixed(2)} ms alone`);
+      const bound = alone * 5 + 3;
+      assert.ok(noUnits < bound, `a session with no units: ${noUnits.toFixed(2)} ms with 40000 other units (bound ${bound.toFixed(2)} ms)`);
+    } finally {
+      closeDb(db);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // The two CI reds of the test above (ubuntu node 26: 82.07 / 47.79 ms = 1.72, and 25.18 / 35.73 ms = 0.705; CI ratio
+  // 0.52-0.58, local 0.29-0.31) were load bursts on the withOthers calls alone: the two series of 15 ran one after the
+  // other. Seam: the ratio measure (tests/_lib/timing.mjs pairMs), with calls of a known cost (this session 1 ms,
+  // store-wide 2 ms: ratio 0.5, the CI ratio) and a runner burst of 8 ms on 8 calls in a row, at every place in the run.
+  // A session-scoped query keeps its ratio under 0.7 wherever the burst lands; a store-wide scan (1.0) still fails.
+  test("#1401 recall/session-scoped-units measure: a load burst on 8 calls in a row does not decide the this-session/store-wide ratio", () => {
+    const red = [];
+    for (let from = 0; from <= 22; from += 4) {
+      let k = 0;
+      const call = (ms) => () => { const i = k++; spin(ms + (i >= from && i < from + 8 ? 8 : 0)); };
+      const { a: withOthers, b: storeWide } = pairMs(call(1), call(2), 15);
+      if (!(withOthers < storeWide * 0.7)) red.push(`burst on calls ${from}-${from + 7}: this session ${withOthers.toFixed(2)} ms, store-wide ${storeWide.toFixed(2)} ms`);
+    }
+    assert.deepEqual(red, []);
+  });
+
+  // #1455 (@Lcstyle): a long session on a large store (700k-940k units of one session) waited 4-15 s per prompt for the
+  // UserPromptSubmit recall. queryUnits tested session_id (an UNINDEXED column) and the compaction boundary (the sources
+  // row) in the WHERE clause, so SQLite read the content row of every match before it ranked: the cost grew with the
+  // number of matches, not with the limit. The recall ranks from the FTS index first and reads content only for the rows
+  // it keeps. Seam: the content rows of this session's low-ranked matches are gone, so any read of them fails; the
+  // recall must still give the same top rows as the old query.
+  test("#1455 recall/rank-before-read: recall reads the content row only of the top rows and keeps the same top rows", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-units-rank-"));
+    const key = "r".repeat(16);
+    const project = { projectKey: key, projectDir: join(root, "projects", key), dbPath: join(root, "projects", key, "context.db"), worktree: root, agent: "claude-code" };
+    const db = await openDb(project);
+    try {
+      const PLANTED = "walrusbeam deploy rolled back after 41 health check failures on canary-3";
+      // Real build log lines of many lengths, so the matches get many different bm25 scores.
+      const line = (k, i) => "step " + i + " of the release pipeline on runner " + (i % 5) + " trace" + " ffff".repeat((k * 37 + i * 11) % 97);
+      const store = (sid, label, k, n, planted) => {
+        const units = Array.from({ length: n }, (_, i) => ({ ord: i, body: planted !== undefined && i === 7 ? planted : line(k, i) }));
+        const { sourceId } = indexText(db, project, sid, label, units.map((u) => u.body).join("\n"), "text");
+        insertUnits(db, sourceId, sid, units);
+        return sourceId;
+      };
+      // 20 outputs of 300 units in one session (every unit matches the prompt), with another session's outputs stored
+      // between them, so this session's rowid span encloses units it must not return.
+      const mine = new Set();
+      for (let k = 0; k < 20; k++) {
+        mine.add(store("long", "Bash:cat build" + k + ".log#toolu_" + k, k, 300, k === 11 ? PLANTED : undefined));
+        if (k % 4 === 0) store("other", "Bash:cat other" + k + ".log#toolu_o" + k, k, 100, PLANTED);
+      }
+      const boundary = Math.max(...mine);
+      store("long", "Bash:cat live.log#toolu_live", 99, 300, PLANTED); // stored after the compaction: still in live context
+      const ASK = "why did the walrusbeam deploy roll back on the release pipeline runner";
+      const match = ASK.split(" ").filter((w) => !["did", "the", "on"].includes(w)).map((w) => '"' + w + '"*').join(" OR ");
+      // The 2.2.7 query (read every match, filter, then rank): the top rows recall must keep.
+      const oldSql = "SELECT u.source_id AS sourceId, u.ord AS ord, u.body AS body, -bm25(line_units) AS score, s.label AS label FROM line_units u JOIN sources s ON s.id = u.source_id " +
+        "WHERE line_units MATCH ? AND u.session_id = ? AND s.id <= ? ORDER BY bm25(line_units) LIMIT 64";
+      const old = db.raw.prepare(oldSql).all(match, "long", boundary);
+      assert.equal(old.length, 64);
+      // Remove the content rows of this session's matches that score below its 200th best match: no top-64 recall
+      // needs them, so a recall that reads only the rows it keeps never touches them.
+      const ranked = db.raw.prepare("SELECT rowid AS id, -bm25(line_units) AS score FROM line_units WHERE line_units MATCH ? AND session_id = 'long' AND source_id <= ? ORDER BY bm25(line_units)").all(match, boundary);
+      const floor = ranked[199].score;
+      const gone = ranked.filter((r) => r.score < floor).map((r) => r.id);
+      assert.ok(gone.length > 5000, "low-ranked matches: " + gone.length);
+      const w = new DatabaseSync(project.dbPath, { defensive: false });
+      try {
+        const del = w.prepare("DELETE FROM line_units_content WHERE id = ?");
+        w.exec("BEGIN");
+        for (const id of gone) del.run(id);
+        w.exec("COMMIT");
+      } finally { w.close(); }
+      let got = [];
+      assert.doesNotThrow(() => { got = queryUnits(db, "long", ASK, 64, boundary); }, "recall read the content row of a match outside its top rows");
+      assert.equal(got.length, 64);
+      assert.equal(got[0].body, PLANTED);
+      assert.ok(got.every((u) => mine.has(u.sourceId)), "only this session's units up to the boundary");
+      assert.deepEqual(got.map((u) => u.score), old.map((r) => r.score));
+      const last = old[old.length - 1].score;
+      const row = (u) => [u.sourceId, u.ord, u.label, u.body].join("\u0000");
+      assert.deepEqual(got.filter((u) => u.score > last).map(row).sort(), old.filter((r) => r.score > last).map((r) => row({ ...r, sourceId: Number(r.sourceId), ord: Number(r.ord) })).sort());
+    } finally {
+      closeDb(db);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // #1504 (@Lcstyle): recall fills its budget with journal rows first; the line units get the bytes left. In 20 of 55 real
+  // prompts under 64 B were left, no unit got in, and the unit ranking (seconds on a large store) was spent for nothing.
+  // A unit line is "@" + label + " line " + (ord + 1) + ":\n" + body plus its newline: at least 12 B more than the
+  // shortest label of this session's outputs (ord 0 gives "1", a unit body is one byte or more). When `room` is under
+  // that, no unit can fit, so recall does not rank. Seam: the line_units index is broken, so any read of it fails.
+  test("#1504 recall/no-room-no-rank: when the bytes left cannot hold the shortest unit line, recall does not read the unit index", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-units-room-"));
+    const key = "m".repeat(16);
+    const project = { projectKey: key, projectDir: join(root, "projects", key), dbPath: join(root, "projects", key, "context.db"), worktree: root, agent: "claude-code" };
+    const db = await openDb(project);
+    try {
+      const line = (k, i) => "step " + i + " of the release pipeline on runner " + (i % 5) + " took " + ((k * 7 + i) % 13) + " s";
+      const labels = [];
+      for (let k = 0; k < 6; k++) {
+        const label = "Bash:cat build" + k + ".log#toolu_" + "x".repeat(k);
+        labels.push(label);
+        const units = Array.from({ length: 200 }, (_, i) => ({ ord: i, body: line(k, i) }));
+        const { sourceId } = indexText(db, project, "long", label, units.map((u) => u.body).join("\n"), "text");
+        insertUnits(db, sourceId, "long", units);
+      }
+      const ASK = "why did the release pipeline stall on runner 3";
+      const ALL = Number.MAX_SAFE_INTEGER;
+      const shortest = Math.min(...labels.map((l) => Buffer.byteLength(l, "utf8")));
+      const want = queryUnits(db, "long", ASK, 64);
+      assert.equal(want.length, 64);
+      // Golden: with room for a unit line, the same units as before (scores, order, rows).
+      assert.deepEqual(queryUnits(db, "long", ASK, 64, ALL, { room: shortest + 12 }), want);
+      assert.deepEqual(queryUnits(db, "long", ASK, 64, ALL, { room: RECALL_BUDGET_BYTES }), want);
+      const w = new DatabaseSync(project.dbPath, { defensive: false });
+      try { w.exec("DELETE FROM line_units_data WHERE id > 10"); } finally { w.close(); }
+      let got = null;
+      assert.doesNotThrow(() => { got = queryUnits(db, "long", ASK, 64, ALL, { room: shortest + 11 }); }, "recall read the unit index with no room for a unit line");
+      assert.deepEqual(got, []);
+      assert.deepEqual(queryUnits(db, "long", ASK, 64, ALL, { room: 0 }), []);
+      // With room for the shortest possible line the ranking runs (so the broken index shows).
+      assert.throws(() => queryUnits(db, "long", ASK, 64, ALL, { room: shortest + 12 }), /corrupt|malformed/i);
+    } finally {
+      closeDb(db);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // #1504 (@Lcstyle): one bm25 pass over 713,000 matching line units took 4.3-8.9 s, past the 5 s hook limit, so the host
+  // dropped the whole answer, recall rows too. The ranking stops at its `deadline` (a performance.now() time) and then
+  // gives no units: a partial ranking would give lower units than the full one, so it gives none. With time left it gives
+  // the same units as an unbounded ranking.
+  test("#1504 recall/rank-deadline: the unit ranking stops at its deadline with no units, and with time left gives the same units", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-units-deadline-"));
+    const key = "d".repeat(16);
+    const project = { projectKey: key, projectDir: join(root, "projects", key), dbPath: join(root, "projects", key, "context.db"), worktree: root, agent: "claude-code" };
+    const db = await openDb(project);
+    try {
+      const PLANTED = "walrusbeam deploy rolled back after 41 health check failures on canary-3";
+      const line = (k, i) => "step " + i + " of the release pipeline on runner " + (i % 5) + " trace" + " ffff".repeat((k * 37 + i * 11) % 97);
+      // 80 outputs of 1,500 units in one session, every unit a match: 120,000 matches to rank.
+      for (let k = 0; k < 80; k++) {
+        const units = Array.from({ length: 1500 }, (_, i) => ({ ord: i, body: k === 41 && i === 7 ? PLANTED : line(k, i) }));
+        const { sourceId } = indexText(db, project, "long", "Bash:cat build" + k + ".log#toolu_" + k, units.slice(0, 20).map((u) => u.body).join("\n"), "text");
+        insertUnits(db, sourceId, "long", units);
+      }
+      const ASK = "why did the walrusbeam deploy roll back on the release pipeline runner";
+      const ALL = Number.MAX_SAFE_INTEGER;
+      const median = (f) => {
+        const t = [];
+        for (let i = 0; i < 5; i++) { const a = performance.now(); f(); t.push(performance.now() - a); }
+        return t.sort((a, b) => a - b)[2];
+      };
+      const want = queryUnits(db, "long", ASK, 64);
+      assert.equal(want.length, 64);
+      assert.equal(want[0].body, PLANTED);
+      // The deadline below is a tenth of this estimate; the ratio check measures the full ranking again, next to the bounded one.
+      const estimate = median(() => queryUnits(db, "long", ASK, 64));
+      // Golden: a deadline that is not reached changes nothing.
+      assert.deepEqual(queryUnits(db, "long", ASK, 64, ALL, { deadline: performance.now() + 60_000 }), want);
+      assert.deepEqual(queryUnits(db, "long", ASK, 64, ALL, { room: RECALL_BUDGET_BYTES, deadline: performance.now() + 60_000 }), want);
+      // A deadline a tenth of the way into the ranking: no units, and the call returns well before a full ranking would.
+      const got = [];
+      // D-CI-TIMING-PAIR-1: the two rankings alternate and each gives its lowest call, so a runner burst lands on both.
+      // D-1504-DEADLINE-PAIR-1: each bounded call takes its deadline from the full ranking just before it, so the
+      // deadline and the ratio come from the same runner window (a burst over the estimate moved only the deadline).
+      let last = estimate;
+      const { a: full, b: bounded } = pairMs(() => {
+        const t = performance.now();
+        queryUnits(db, "long", ASK, 64);
+        last = performance.now() - t;
+      }, () => { got.push(queryUnits(db, "long", ASK, 64, ALL, { deadline: performance.now() + last / 10 })); }, 5);
+      assert.ok(got.every((g) => Array.isArray(g) && g.length === 0), "a ranking past its deadline gave units: " + got.map((g) => g.length).join(","));
+      assert.ok(bounded < full / 2, `bounded ${bounded.toFixed(1)} ms, full ranking ${full.toFixed(1)} ms`);
+      assert.deepEqual(queryUnits(db, "long", ASK, 64, ALL, { deadline: performance.now() - 1 }), []);
+      // The statement stopped by the deadline leaves nothing behind: the next ranking is whole.
+      assert.deepEqual(queryUnits(db, "long", ASK, 64), want);
+    } finally {
+      closeDb(db);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // The one CI red of the test above (macOS node 24: bounded 234.9 ms, full ranking 118.4 ms; local ratio 0.18-0.22) was a
+  // load burst on the bounded calls alone: the two series ran one after the other, so a burst over a few calls in a row
+  // moved one median and not the other. Seam: the ratio measure (tests/_lib/timing.mjs pairMs), with calls of a known
+  // cost (full 6 ms, bounded 1.5 ms: ratio 0.25, the local ratio) and a runner burst of 30 ms on 4 calls in a row, at
+  // every place in the run. A correct ranking keeps its ratio under 1/2 wherever the burst lands.
+  test("#1504 recall/rank-deadline measure: a load burst on 4 calls in a row does not decide the bounded/full ratio", () => {
+    const red = [];
+    for (let from = 0; from <= 6; from += 2) {
+      let k = 0;
+      const call = (ms) => () => { const i = k++; spin(ms + (i >= from && i < from + 4 ? 30 : 0)); };
+      const { a: full, b: bounded } = pairMs(call(6), call(1.5), 5);
+      if (!(bounded < full / 2)) red.push(`burst on calls ${from}-${from + 3}: bounded ${bounded.toFixed(1)} ms, full ranking ${full.toFixed(1)} ms`);
+    }
+    assert.deepEqual(red, []);
+  });
+
+  // #1544: the hook ranks up to RECALL_MAX_ROWS rows on every prompt of a compacted session. A row too large for the
+  // recall block never goes out (large outputs come back as line units), yet the whole body went to BM25: 2 outputs of
+  // 16 MB cost ~455 ms per prompt, and words deep in such a body changed which other rows went out. Such a row is ranked
+  // on the part the recall block could hold, so the cost follows RECALL_BUDGET_BYTES, not the body size. A row that fits
+  // is ranked whole, as before (GOLDEN_1505 below holds rows of 2-5 KB).
+  const ASK_1544 = "why did the zebraquux migration fail with ETIMEDOUT";
+  const ERR_1544 = row({ seq: 2, kind: "toolerr", tool: "Bash", key: "npm run migrate", ok: 0, exit_code: 1,
+    body: "Exit code 1\nzebraquux migration failed: connect ETIMEDOUT 10.0.0.7:5432" });
+  const HEAD_1544 = "Exit code 0\n" + "lexer parser token stream ".repeat(Math.ceil(16 * RECALL_BUDGET_BYTES / 26));
+  const big1544 = (seq, tail) => row({ seq, kind: "cmd", tool: "Bash", key: "npm run build " + seq, body: HEAD_1544 + tail });
+
+  test("#1544 recall/rank-bound: words past what the recall block can hold of a large row do not change the block", () => {
+    // Same token count in both tails, so only the words differ: the asked words, or other words.
+    const asked = "zebraquux migration ETIMEDOUT failed ".repeat(400);
+    const other = "router config schema index ".repeat(400);
+    const bigs = (tail) => [3, 4, 5, 6, 7, 8, 9, 10].map((seq) => big1544(seq, tail));
+    const withAsked = pickRecall([...filler(), ERR_1544, ...bigs(asked)], ASK_1544, new Set());
+    const withOther = pickRecall([...filler(), ERR_1544, ...bigs(other)], ASK_1544, new Set());
+    const want = [RECALL_OPEN_TAG, recallLine(ERR_1544), RECALL_CLOSE_TAG].join("\n");
+    assert.deepEqual({ seqs: withOther.seqs, text: withOther.text }, { seqs: [2], text: want });
+    assert.deepEqual({ seqs: withAsked.seqs, text: withAsked.text }, { seqs: [2], text: want }, "the asked words deep in rows 3-10 changed the block");
+  });
+
+  test("#1544 recall/rank-cost: rows of 16 MB rank in about the time of rows of 64 KB, with the same block", () => {
+    // 300 rows of a long session, the failing row, and 2 outputs too large for the recall block.
+    const rows = [];
+    for (let k = 0; k < 25; k++) rows.push(...filler().map((r) => ({ ...r, seq: 1000 + 100 * k + r.seq })));
+    const store = (bytes) => [...rows, ERR_1544,
+      ...[3, 4].map((seq) => row({ seq, kind: "cmd", tool: "Bash", key: "npm run build " + seq,
+        body: "Exit code 0\n" + "router config schema index ".repeat(Math.ceil(bytes / 27)) }))];
+    const huge = store(16 * 1024 * 1024);
+    const small = store(64 * 1024);
+    assert.equal(pickRecall(huge, ASK_1544, new Set()).text, pickRecall(small, ASK_1544, new Set()).text);
+    assert.deepEqual(pickRecall(huge, ASK_1544, new Set()).seqs, [2]);
+    const { a: hugeMs, b: smallMs } = pairMs(() => pickRecall(huge, ASK_1544, new Set()), () => pickRecall(small, ASK_1544, new Set()), 5);
+    assert.ok(hugeMs < smallMs * 2, `2 x 16 MB rows ${hugeMs.toFixed(1)} ms, 2 x 64 KB rows ${smallMs.toFixed(1)} ms`);
+  });
+});
+
+describe("ADR-0009 section 7: recall read cost (#1505)", { concurrency: CONC }, () => {
+  // #1505 (@Lcstyle): readRecallRows runs on every prompt of a compacted session. The 2.2.18 query (OLD_SQL) walks the
+  // table back from the newest row (SCAN events) and reads every row of this session after its compaction and every row
+  // of other worktrees, bodies included, until RECALL_MAX_ROWS rows match: 4.1-7.8 s and 50-91 MB per prompt on a busy
+  // 2.3 GB store. The read takes each half (this session up to its boundary, the other sessions of this worktree) from an
+  // index and reads the table only for the rows it returns, with the same rows and the same recall block. A hook on a
+  // store that waits for the new index (D-1457-HOOK-DEFER-3: the server open builds it) reads the same rows.
+  const OLD_SQL = "SELECT * FROM events WHERE kind <> 'cost' AND ((session_id = ? AND seq <= ?) OR (worktree = ? AND session_id <> ?)) ORDER BY seq DESC LIMIT ?";
+  // The events indexes of a version-10 store (2.2.18).
+  const V10_EVENT_INDEXES = ["idx_events_call_id", "idx_events_cost_session_turn", "idx_events_session_kind_key_seq", "idx_events_session_kind_seq", "idx_events_session_seq_state"];
+  const PLANTED_OLD = "walrusbeam migration failed on shard 7 with a lock timeout";
+  const PLANTED_DECISION = "Q: what about the walrusbeam shard 7 lock? → A: pin walrusbeam to 3.2";
+  const PLANTED_LIVE = "walrusbeam shard 7 rollback finished, still in the live context";
+  const PLANTED_OTHER = "walrusbeam shard 7 migration notes of the feature worktree";
+  const ASK = "why did the walrusbeam migration fail on shard 7";
+  const WORDS = ("build test deploy cache router config schema index query table column parser lexer token stream buffer " +
+    "socket client server worker queue retry timeout logger metric trace span bundle module export import package release " +
+    "branch commit merge rebase review patch diff hunk lint format coverage fixture mock stub runner shell script docs").split(" ");
+
+  function rng(seed) {
+    let s = seed >>> 0;
+    return () => ((s = (Math.imul(s, 1664525) + 1013904223) >>> 0) / 4294967296);
+  }
+
+  // Worktree root: prior sessions p-1, p-2 (p-1 holds PLANTED_OLD), s-slow (holds PLANTED_DECISION, compacts after phase 1,
+  // then logs 1,500 more rows with PLANTED_LIVE), p-3 (a session after that compaction: still a candidate), s-none (never
+  // compacts). Worktree "-feature" of the same project: b-1 with 2-5 KB bodies (PLANTED_OTHER), s-fast (compacts near the
+  // end). s-new compacted with no row of its own. Cost rows on every sixth row. Fixed seed and times: same store each run.
+  async function store1505() {
+    const root = mkdtempSync(join(tmpdir(), "cm-1505-"));
+    const key = "q".repeat(16);
+    const project = {
+      projectKey: key, projectDir: join(root, "projects", key), dbPath: join(root, "projects", key, "context.db"),
+      worktree: root, containmentRoot: root, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR",
+    };
+    const other = root + "-feature";
+    const r = rng(1505);
+    const text = (n) => Array.from({ length: n }, () => WORDS[Math.floor(r() * WORDS.length)]).join(" ");
+    let at = 1_700_000_000_000;
+    const db = await openDb(project);
+    db.raw.exec("PRAGMA synchronous = OFF"); // setup only
+    const base = (sid, worktree, turn) => ({ session_id: sid, worktree, agent: "claude-code", tool: null, key: null, path: null,
+      ok: 1, exit_code: 0, bytes: 0, body: "", sandbox_bytes: 0, returned_bytes: 0, turn });
+    const add = (sid, worktree, i, big) => {
+      const b = base(sid, worktree, 1 + Math.floor(i / 6));
+      const w = WORDS[i % WORDS.length];
+      const k = i % 6;
+      const row = k === 0 ? { ...b, kind: "prompt", body: text(9) }
+        : k === 5 ? { ...b, kind: "cost", bytes: 100 + i }
+        : k === 3 ? { ...b, kind: "edit", tool: "Edit", path: "src/" + w + ".ts" }
+        : { ...b, kind: "cmd", tool: "Bash", key: canonicalKey("Bash", "npm run " + w), ok: i % 7 === 0 ? 0 : 1,
+          exit_code: i % 7 === 0 ? 1 : 0, body: text(big ? 300 + Math.floor(r() * 500) : 14) };
+      appendEvent(db, row, at++);
+    };
+    const put = (row) => appendEvent(db, row, at++);
+    const run = (sid, worktree, from, n, big = false) => Array.from({ length: n }, (_, i) => () => add(sid, worktree, from + i, big));
+    const spread = (...lists) => {
+      const pos = lists.map(() => 0);
+      for (let left = true; left;) {
+        left = false;
+        for (let s = 0; s < lists.length; s++) {
+          if (pos[s] >= lists[s].length) continue;
+          lists[s][pos[s]++]();
+          left = true;
+        }
+      }
+    };
+    const maxSeq = () => Number(db.raw.prepare("SELECT MAX(seq) AS m FROM events").get().m);
+    try {
+      spread(run("p-1", root, 0, 120), run("p-2", root, 0, 120), run("s-slow", root, 0, 260), run("s-slow", other, 400, 6),
+        run("s-none", root, 0, 80), run("b-1", other, 0, 200, true));
+      put({ ...base("p-1", root, 30), kind: "cmd", tool: "Bash", key: canonicalKey("Bash", "npm run migrate"), ok: 0, exit_code: 1, body: PLANTED_OLD });
+      put({ ...base("s-slow", root, 50), kind: "decision", key: "q1", body: PLANTED_DECISION });
+      const slow = maxSeq();
+      spread(run("s-slow", root, 260, 1500), run("b-1", other, 200, 2500, true), run("p-3", root, 0, 40), run("s-fast", other, 0, 300));
+      put({ ...base("s-slow", root, 400), kind: "cmd", tool: "Bash", key: canonicalKey("Bash", "npm run rollback"), body: PLANTED_LIVE });
+      put({ ...base("b-1", other, 900), kind: "cmd", tool: "Bash", key: canonicalKey("Bash", "npm run notes"), body: PLANTED_OTHER });
+      const fast = maxSeq();
+      spread(run("s-fast", other, 300, 20), run("b-1", other, 2700, 30, true));
+      const cases = [
+        { sid: "s-slow", worktree: root, boundary: slow },
+        { sid: "s-fast", worktree: other, boundary: fast },
+        { sid: "s-none", worktree: root, boundary: Number.MAX_SAFE_INTEGER }, // a marker from before #1394: no boundary
+        { sid: "s-new", worktree: root, boundary: slow },
+      ];
+      return { root, project, cases };
+    } finally {
+      closeDb(db);
+    }
+  }
+
+  // The same rows as a version-10 store: the events indexes of 2.2.18 only, user_version 10.
+  function v10Copy(project, root) {
+    const path = join(root, "v10.db");
+    const src = new DatabaseSync(project.dbPath);
+    try { src.exec("VACUUM INTO '" + path.replaceAll("'", "''") + "'"); } finally { src.close(); }
+    const db = new DatabaseSync(path);
+    try {
+      const names = db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'events' AND sql IS NOT NULL").all().map((x) => x.name);
+      for (const n of names) if (!V10_EVENT_INDEXES.includes(n)) db.exec("DROP INDEX " + n);
+      db.exec("ALTER TABLE sources DROP COLUMN chunk_lo; ALTER TABLE sources DROP COLUMN chunk_hi; PRAGMA user_version = 10");
+      const left = db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'events' AND sql IS NOT NULL ORDER BY name").all().map((x) => x.name);
+      assert.deepEqual(left, V10_EVENT_INDEXES);
+    } finally {
+      db.close();
+    }
+    return path;
+  }
+
+  let store;
+  before(async () => { store = await store1505(); });
+  after(() => { if (store !== undefined) rmSync(store.root, { recursive: true, force: true }); });
+
+  // The read cost, counted in rows and read from the plan, not ms (robust on a loaded runner). A statement whose plan on
+  // events reads only an index (COVERING INDEX) reads no table row; every row a statement that reads the table returns
+  // counts. The table rows read must not pass the rows readRecallRows returns, and no statement walks the whole table.
+  test("#1505 the recall read takes each half from an index and reads the table only for the rows it returns", async () => {
+    const db = await openDb(store.project, { readOnly: true });
+    try {
+      for (const c of store.cases) {
+        const runs = new Map(); // sql -> rows returned
+        const counted = (sql, n) => runs.set(sql, (runs.get(sql) ?? 0) + n);
+        const wrapStmt = (stmt, sql) => new Proxy(stmt, {
+          get(t, p) {
+            if (p === "all") return (...a) => { const v = t.all(...a); counted(sql, v.length); return v; };
+            if (p === "get") return (...a) => { const v = t.get(...a); counted(sql, v === undefined ? 0 : 1); return v; };
+            if (p === "iterate") return function* (...a) { for (const v of t.iterate(...a)) { counted(sql, 1); yield v; } };
+            const v = t[p];
+            return typeof v === "function" ? v.bind(t) : v;
+          },
+        });
+        const raw = new Proxy(db.raw, {
+          get(t, p) {
+            if (p === "prepare") return (sql) => wrapStmt(t.prepare(sql), sql);
+            const v = t[p];
+            return typeof v === "function" ? v.bind(t) : v;
+          },
+        });
+        const got = readRecallRows({ ...db, raw }, c.sid, c.worktree, C.RECALL_MAX_ROWS, c.boundary);
+        const want = db.raw.prepare(OLD_SQL).all(c.sid, c.boundary, c.worktree, c.sid, C.RECALL_MAX_ROWS);
+        assert.deepEqual(got.map((x) => x.seq), want.map((x) => x.seq), c.sid + ": same rows");
+        let tableRows = 0;
+        const plans = [];
+        for (const [sql, n] of runs) {
+          const detail = db.raw.prepare("EXPLAIN QUERY PLAN " + sql).all().map((p) => p.detail);
+          plans.push(sql + "\n  " + detail.join("\n  "));
+          const onEvents = detail.filter((d) => d.includes(" events"));
+          if (onEvents.some((d) => !d.includes("COVERING INDEX"))) tableRows += n;
+        }
+        const plan = plans.join("\n");
+        assert.ok(!plan.split("\n").some((d) => d.includes("SCAN events") && !d.includes("COVERING INDEX")),
+          c.sid + ": no walk over the table rows\n" + plan);
+        assert.ok(tableRows <= got.length, c.sid + ": table rows read " + tableRows + ", rows returned " + got.length + "\n" + plan);
+      }
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  // Goldens: the recall block bytes on main 227719f8 (2.2.18), as sha256 prefix and byte length.
+  const GOLDEN_1505 = {
+    "s-slow": "db076de8bc9acc2f:229",
+    "s-fast": "3d7bcdf7c5fb3e3b:138",
+    "s-none": "c044bff11a92a66b:146",
+    "s-new": "c044bff11a92a66b:146",
+  };
+  const sha1505 = (text) => createHash("sha256").update(text, "utf8").digest("hex").slice(0, 16) + ":" + Buffer.byteLength(text, "utf8");
+
+  test("#1505 the recall read keeps the 2.2.18 rows and recall block, on the newest store and on a version-10 store", async () => {
+    const db = await openDb(store.project, { readOnly: true });
+    const path10 = v10Copy(store.project, store.root);
+    const raw10 = new DatabaseSync(path10, { readOnly: true });
+    const db10 = { raw: raw10, projectKey: store.project.projectKey, path: path10, readOnly: true };
+    const blocks = {};
+    try {
+      for (const c of store.cases) {
+        for (const limit of [C.RECALL_MAX_ROWS, 7, 100000]) {
+          const want = db.raw.prepare(OLD_SQL).all(c.sid, c.boundary, c.worktree, c.sid, limit);
+          assert.deepEqual(readRecallRows(db, c.sid, c.worktree, limit, c.boundary), want, c.sid + " limit " + limit + ": newest store");
+          assert.deepEqual(readRecallRows(db10, c.sid, c.worktree, limit, c.boundary), want, c.sid + " limit " + limit + ": version-10 store");
+        }
+        const block = pickRecall(readRecallRows(db, c.sid, c.worktree, C.RECALL_MAX_ROWS, c.boundary), ASK, new Set()).text;
+        assert.equal(pickRecall(readRecallRows(db10, c.sid, c.worktree, C.RECALL_MAX_ROWS, c.boundary), ASK, new Set()).text, block, c.sid + ": same block on a version-10 store");
+        if (c.sid in GOLDEN_1505) blocks[c.sid] = sha1505(block);
+        if (c.sid === "s-slow") {
+          assert.ok(block.includes(PLANTED_OLD) && block.includes("pin walrusbeam to 3.2"), block);
+          assert.ok(!block.includes(PLANTED_LIVE) && !block.includes(PLANTED_OTHER), "rows after the boundary and of other worktrees stay out\n" + block);
+        }
+      }
+      assert.deepEqual(blocks, GOLDEN_1505);
+    } finally {
+      closeDb(db);
+      raw10.close();
+    }
+  });
 });
 
 describe("ADR-0009 section 8: decision tag, timeline and cross-session ranking in ctx_search", { concurrency: CONC }, () => {
@@ -1280,14 +1798,35 @@ describe("ADR-0009 section 8: decision tag, timeline and cross-session ranking i
 
   test("[M4] GP5/timeline-offset-and-relevance-after-invalid-args", withRoot("cm-sd12-", async (root) => {
     const ctx = ctxAt(root, "s1");
-    const a = await ctxSearch.handler({ queries: [], sort: "timeline", offset: 0 }, ctx);
+    const a = await ctxSearch.handler({ queries: [], sort: "timeline", offset: 20 }, ctx);
     assert.equal(a.isError, true);
     assert.ok(a.text.startsWith("Invalid argument offset."), a.text);
-    const b = await ctxSearch.handler({ queries: ["x"], after: 0 }, ctx);
+    const b = await ctxSearch.handler({ queries: ["x"], after: 1700000000 }, ctx);
     assert.equal(b.isError, true);
     assert.ok(b.text.startsWith("Invalid argument after."), b.text);
-    const c = await ctxSearch.handler({ queries: ["x"], sort: "relevance", after: 0, source: C.DECISION_SOURCE }, ctx);
+    const c = await ctxSearch.handler({ queries: ["x"], sort: "relevance", after: 1700000000, source: C.DECISION_SOURCE }, ctx);
     assert.equal(c.isError, true);
+  }));
+
+  // #1354 (D-R54-SEARCH-ZERO-1): a client that sends the whole schema fills offset:0, after:0 and source:"".
+  // 0 is the first page of either cursor and a blank source names no source, so the call answers as if the
+  // fields were absent and finds the indexed row.
+  test("[M4] GP5/explicit-zero-is-not-paging", withRoot("cm-sd12z-", async (root) => {
+    const ctx = ctxAt(root, "s1");
+    await ctxIndex.handler({ content: "README overview: how the project starts", source: "readme-notes" }, ctx);
+    const pairs = [
+      [{ queries: ["README overview"], scope: "session", sort: "timeline", offset: 0, after: 0 }, { queries: ["README overview"], scope: "session", sort: "timeline" }],
+      [{ queries: ["README overview"], scope: "session", offset: 0, after: 0 }, { queries: ["README overview"], scope: "session" }],
+      [{ queries: ["README overview"], source: "", offset: 0, after: 0 }, { queries: ["README overview"] }],
+      [{ queries: ["README overview"], source: "  ", sort: "timeline", offset: 0, after: 0 }, { queries: ["README overview"], sort: "timeline" }],
+    ];
+    for (const [zero, bare] of pairs) {
+      const z = await ctxSearch.handler(zero, ctx);
+      const b = await ctxSearch.handler(bare, ctx);
+      assert.equal(z.isError, false, JSON.stringify(zero) + " -> " + z.text);
+      assert.ok(b.text.includes("README overview"), JSON.stringify(bare) + " -> " + b.text);
+      assert.equal(z.text, b.text, JSON.stringify(zero));
+    }
   }));
 
   // ---- cross-session ranking (§8.3, D4, #895; ADR-0009 §8.4 last case) ----
@@ -1323,4 +1862,323 @@ describe("ADR-0009 section 8: decision tag, timeline and cross-session ranking i
     const out = await ctxSearch.handler({ queries: ["fuse"], scope: "project" }, mine);
     assert.deepEqual(labelsOf(out.text), ["a", "c", "b"]);
   }));
+});
+
+describe("ADR-0009 section 1: edit row from a Claude Code Edit/Write PostToolUse (#1456)", () => {
+  // ADR-0009 §1 kind table: an `edit` row holds the Write/Edit file path and ok/fail. Claude Code's Edit and Write
+  // tool_response also carries originalFile, the whole pre-edit file, which the model never sees
+  // (contentNotInModelContext: true). The row body kept it: one full copy of the file per edit, 57% of a 2.2 GB DB.
+  // Spawns the real hook entry with the Claude Code payload shape; one temp HOME per test.
+  const ENTRY = join(import.meta.dirname, "..", "src", "entries", "hook.ts");
+  const ORIGINAL = "x".repeat(200_000) + "\n";
+  let root;
+  before(() => { root = realpathSync(mkdtempSync(join(tmpdir(), "cm-1456-"))); });
+  after(() => rmSync(root, { recursive: true, force: true }));
+
+  function run(name, toolName, toolInput, toolResponse) {
+    const home = join(root, name);
+    const proj = join(home, "proj");
+    mkdirSync(proj, { recursive: true });
+    const payload = { session_id: "s1456-" + name, transcript_path: join(home, "t.jsonl"), cwd: proj, permission_mode: "default",
+      hook_event_name: "PostToolUse", tool_name: toolName, tool_input: toolInput(proj), tool_response: toolResponse(proj), tool_use_id: "tu-" + name };
+    const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, CLAUDE_PROJECT_DIR: proj };
+    execFileSync(process.execPath, [ENTRY, "--agent", "claude-code"], { input: JSON.stringify(payload), cwd: proj, env, encoding: "utf8" });
+    const base = join(home, ".context-mode", "projects");
+    const out = [];
+    for (const d of readdirSync(base)) {
+      const db = new DatabaseSync(join(base, d, "context.db"), { readOnly: true });
+      try { out.push(...db.prepare("SELECT tool, path, ok, body FROM events WHERE kind = 'edit'").all()); } finally { db.close(); }
+    }
+    return { proj, rows: out };
+  }
+
+  test("#1456: an Edit row keeps path, ok and the edit fields, and stores no originalFile", () => {
+    const patch = [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ["-x", "+y"] }];
+    const { proj, rows } = run("edit", "Edit",
+      (d) => ({ file_path: join(d, "big.txt"), old_string: "x", new_string: "y" }),
+      (d) => ({ filePath: join(d, "big.txt"), oldString: "x", newString: "y", originalFile: ORIGINAL, structuredPatch: patch,
+        userModified: false, replaceAll: false, contentNotInModelContext: true }));
+    assert.equal(rows.length, 1, "one edit row per call");
+    const r = rows[0];
+    assert.equal(r.path, join(proj, "big.txt"));
+    assert.equal(r.ok, 1);
+    const body = JSON.parse(r.body);
+    assert.equal("originalFile" in body, false, `originalFile is in the stored body (${Buffer.byteLength(r.body)} B)`);
+    assert.equal(body.filePath, join(proj, "big.txt"));
+    assert.equal(body.oldString, "x");
+    assert.equal(body.newString, "y");
+    assert.deepEqual(body.structuredPatch, patch);
+    assert.equal(body.replaceAll, false);
+    assert.ok(Buffer.byteLength(r.body) < 1000, `body is ${Buffer.byteLength(r.body)} B`);
+  });
+
+  test("#1456: a Write row keeps path, ok and the new content, and stores no originalFile", () => {
+    const patch = [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ["-" + "x".repeat(10), "+new"] }];
+    const { proj, rows } = run("write", "Write",
+      (d) => ({ file_path: join(d, "big.txt"), content: "new\n" }),
+      (d) => ({ type: "update", filePath: join(d, "big.txt"), content: "new\n", structuredPatch: patch, originalFile: ORIGINAL }));
+    assert.equal(rows.length, 1, "one edit row per call");
+    const r = rows[0];
+    assert.equal(r.path, join(proj, "big.txt"));
+    assert.equal(r.ok, 1);
+    const body = JSON.parse(r.body);
+    assert.equal("originalFile" in body, false, `originalFile is in the stored body (${Buffer.byteLength(r.body)} B)`);
+    assert.equal(body.type, "update");
+    assert.equal(body.filePath, join(proj, "big.txt"));
+    assert.equal(body.content, "new\n");
+    assert.deepEqual(body.structuredPatch, patch);
+    assert.ok(Buffer.byteLength(r.body) < 1000, `body is ${Buffer.byteLength(r.body)} B`);
+  });
+});
+
+describe("ADR-0009 section 6: the state block read is sized by the block, not by the session's bodies", { concurrency: CONC }, () => {
+  // #1457: SessionStart(compact) and ctx_resume render a block of at most STATE_BUDGET bytes. The block reads prompt and
+  // decision bodies only; cmd/toolerr/edit/index lines come from key, path and seq. A session with large cmd bodies
+  // (captured tool output) must render the same bytes at a cost well under a read of every body in the session.
+  test("#1457 ctx_resume state block: same bytes, cost well under the whole-session body read", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-1457-"));
+    const key = "r".repeat(16);
+    const project = {
+      projectKey: key, projectDir: join(root, "projects", key), dbPath: join(root, "projects", key, "context.db"),
+      worktree: root, containmentRoot: root, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR",
+    };
+    const sid = "s-1457";
+    const db = await openDb(project);
+    const BIG = "x".repeat(48 * 1024); // one captured tool output
+    const row = (o) => ({ session_id: sid, worktree: root, agent: "claude-code", tool: null, key: null, path: null, ok: 1,
+      exit_code: 0, bytes: 0, body: "", turn: 1, sandbox_bytes: 0, returned_bytes: 0, ...o });
+    let expected;
+    try {
+      for (let i = 0; i < 1200; i++) {
+        const turn = 1 + Math.floor(i / 40);
+        if (i % 40 === 0) appendEvent(db, row({ kind: "prompt", body: "fix step " + i + " of the billing export\nmore detail", turn }));
+        if (i % 97 === 0) appendEvent(db, row({ kind: "decision", key: "q" + (i % 3), body: "Q: which db? → A: sqlite " + i, turn }));
+        if (i % 50 === 0) appendEvent(db, row({ kind: "edit", tool: "Edit", path: "src/f" + (i % 7) + ".ts", turn }));
+        if (i % 300 === 0) appendEvent(db, row({ kind: "index", tool: "ctx_index", key: "doc-" + i, turn }));
+        const fail = i % 61 === 0;
+        appendEvent(db, row({ kind: "cmd", tool: "Bash", key: canonicalKey("Bash", "npm test -- " + (i % 9)), ok: fail ? 0 : 1,
+          exit_code: fail ? 1 : 0, body: BIG, turn }));
+      }
+      const rows = readSessionEvents(db, sid);
+      expected = renderState(rows, rows.at(-1).turn, { sources: [], units: [] });
+    } finally {
+      closeDb(db);
+    }
+    const ctx = { project, sessionId: sid, turn: 0, signal: new AbortController().signal, protocolVersion: "2025-06-18" };
+    const median = async (f) => {
+      const t = [];
+      for (let i = 0; i < 9; i++) { const a = performance.now(); await f(); t.push(performance.now() - a); }
+      return t.sort((a, b) => a - b)[4];
+    };
+    const reply = await ctxResume.handler({}, ctx);
+    assert.equal(reply.isError, false);
+    assert.ok(reply.text.startsWith("<context_mode_state "), reply.text);
+    assert.ok(Buffer.byteLength(reply.text, "utf8") <= STATE_BUDGET);
+    assert.equal(reply.text, expected, "the block bytes stay the same");
+    const resume = await median(() => ctxResume.handler({}, ctx));
+    const ro = await openDb(project, { readOnly: true });
+    let fullRead;
+    try {
+      fullRead = await median(() => ro.raw.prepare("SELECT * FROM events WHERE session_id = ? ORDER BY seq ASC").all(sid));
+    } finally {
+      closeDb(ro);
+    }
+    // A read of every body is the cost before #1457 (resume >= fullRead). The bound 0.5 leaves room for runner load.
+    assert.ok(resume < 0.5 * fullRead, "ctx_resume " + resume.toFixed(1) + " ms vs whole-session body read " + fullRead.toFixed(1) + " ms");
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  // #1457 (reopened): synthetic sessions with a fixed seed. Each row mix covers one rule of the block: a failure that a
+  // later row of the same key (cmd or toolerr) resolves, keys and prompts over POINTER_MIN, keyless rows, decisions that
+  // repeat a key, the per-section and total caps, a session with no prompt, and foreign rows of other sessions between.
+  function rng1457(seed) {
+    let s = seed >>> 0;
+    return () => {
+      s = (s + 0x6d2b79f5) >>> 0;
+      let t = s;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const SPECS_1457 = [
+    { sid: "s-1457-mixed", seed: 1, turns: 40, perTurn: 25, cmds: 30, paths: 20, decisions: 8, fail: 0.12 },
+    { sid: "s-1457-caps", seed: 2, turns: 130, perTurn: 12, cmds: 140, paths: 120, decisions: 70, fail: 0.3 },
+    { sid: "s-1457-errors", seed: 3, turns: 6, perTurn: 40, cmds: 12, paths: 2, decisions: 0, fail: 0.5, onlyErrors: true },
+    { sid: "s-1457-noprompt", seed: 4, turns: 20, perTurn: 10, cmds: 15, paths: 9, decisions: 3, fail: 0.2, noPrompt: true },
+    { sid: "s-1457-tiny", seed: 5, turns: 1, perTurn: 3, cmds: 2, paths: 1, decisions: 1, fail: 0.5 },
+  ];
+  function rows1457(spec, root) {
+    const r = rng1457(spec.seed);
+    const pick = (n) => Math.floor(r() * n);
+    const base = { session_id: spec.sid, worktree: root, agent: "claude-code", tool: null, key: null, path: null, ok: 1,
+      exit_code: 0, bytes: 0, body: "", sandbox_bytes: 0, returned_bytes: 0 };
+    const cmdKey = (i) => canonicalKey("Bash", i % 11 === 0 ? "node scripts/run.mjs --case " + i + " " + "--flag ".repeat(120)
+      : "npm test -- part " + i + (i % 5 === 0 ? " && echo 'é ünïcode'" : ""));
+    const out = [];
+    for (let turn = 1; turn <= spec.turns; turn++) {
+      if (!spec.noPrompt) {
+        const n = pick(4);
+        const body = n === 0 ? "\n\n  fix the billing export, step " + turn + "\nsecond line"
+          : n === 1 ? "Rapor çıktısını düzelt " + turn + " — 日本語"
+          : n === 2 ? "long ask " + turn + " " + "word ".repeat(150) : "ask " + turn;
+        out.push({ ...base, kind: "prompt", body, turn });
+      }
+      out.push({ ...base, kind: "cost", turn, bytes: 100 + turn });
+      for (let j = 0; j < spec.perTurn; j++) {
+        const x = r();
+        if (spec.onlyErrors || x < 0.55) {
+          const i = pick(spec.cmds);
+          const fail = r() < spec.fail;
+          const tool = spec.onlyErrors && r() < 0.3 ? "Read" : "Bash";
+          const kind = tool === "Read" ? "toolerr" : "cmd";
+          const key = r() < 0.03 ? null : cmdKey(i);
+          out.push({ ...base, kind, tool, key, ok: fail ? 0 : 1, exit_code: fail ? 1 : 0,
+            body: r() < 0.15 ? "out ".repeat(2048) : "ok " + i, bytes: 10, turn });
+        } else if (x < 0.8) {
+          out.push({ ...base, kind: "edit", tool: "Edit", path: r() < 0.02 ? null : "src/m" + pick(spec.paths) + ".ts", turn });
+        } else if (x < 0.88 && spec.decisions > 0) {
+          const k = pick(spec.decisions);
+          out.push({ ...base, kind: "decision", key: k % 4 === 0 ? null : "q" + k,
+            body: k % 9 === 8 ? "" : "Q: which store for part " + k + "? → A: sqlite " + turn, turn });
+        } else if (x < 0.92) {
+          out.push({ ...base, kind: "index", tool: "ctx_index", key: r() < 0.1 ? null : "doc-" + pick(40), turn });
+        } else {
+          const fail = r() < 0.5;
+          out.push({ ...base, kind: "toolerr", tool: "Read", key: "Read: src/m" + pick(spec.paths) + ".ts", ok: fail ? 0 : 1, turn });
+        }
+      }
+    }
+    return out;
+  }
+  async function store1457(name, specs) {
+    const root = mkdtempSync(join(tmpdir(), "cm-1457-" + name + "-"));
+    const key = "s".repeat(16);
+    const project = {
+      projectKey: key, projectDir: join(root, "projects", key), dbPath: join(root, "projects", key, "context.db"),
+      worktree: root, containmentRoot: root, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR",
+    };
+    const db = await openDb(project);
+    db.raw.exec("PRAGMA synchronous = OFF"); // setup only: a few thousand one-row commits without a disk flush each
+    try {
+      const lists = specs.map((s) => rows1457(s, root));
+      const foreign = rows1457({ sid: "s-1457-other", seed: 99, turns: 30, perTurn: 20, cmds: 30, paths: 20, decisions: 8, fail: 0.2 }, root);
+      lists.push(foreign);
+      // Interleave the sessions row by row, so one session's rows are spread over the table as on a busy store.
+      const at = lists.map(() => 0);
+      for (let left = true; left;) {
+        left = false;
+        for (let s = 0; s < lists.length; s++) {
+          if (at[s] >= lists[s].length) continue;
+          appendEvent(db, lists[s][at[s]++]);
+          left = true;
+        }
+      }
+    } finally {
+      closeDb(db);
+    }
+    return { root, project };
+  }
+  const sha1457 = (text) => createHash("sha256").update(text, "utf8").digest("hex").slice(0, 16) + ":" + Buffer.byteLength(text, "utf8");
+
+  // Goldens: the block bytes on main 68eb7fcd (before the #1457 read change), as sha256 prefix and byte length. The compact
+  // block is the SessionStart(compact) text (dispatch compactText: renderState(readStateRows, ev.turn ?? 0, prefix)).
+  const GOLDEN_1457 = {
+    "compact s-1457-mixed": "3d9977febde6b6c4:2042",
+    "compact s-1457-caps": "7f8abfa944b98863:2046",
+    "compact s-1457-errors": "96259009c51f01a1:664",
+    "compact s-1457-noprompt": "8e5f6a32124d923e:980",
+    "compact s-1457-tiny": "e88e33b6c8b29ea9:247",
+    "compact s-1457-none": "ffd46f55f63f9633:147",
+    "resume s-1457-mixed": "f6c6955c778e84ab:2048",
+    "resume s-1457-caps": "b311703f686eca71:2044",
+    "resume s-1457-errors": "be459e37a7de0e5d:508",
+    "resume s-1457-noprompt": "cca3b4770f534a14:941",
+    "resume s-1457-tiny": "c0e20e4b1b063e9b:169",
+  };
+
+  test("#1457 the state block keeps the same bytes on several sessions (SessionStart(compact) and ctx_resume)", async () => {
+    const { root, project } = await store1457("golden", SPECS_1457);
+    const prefix = getAdapter("claude-code").toolNamePrefix;
+    const got = {};
+    try {
+      const db = await openDb(project, { readOnly: true });
+      try {
+        for (const sid of [...SPECS_1457.map((s) => s.sid), "s-1457-none"]) {
+          const block = renderState(readStateRows(db, sid), 0, undefined, prefix);
+          assert.equal(block, renderState(readSessionEvents(db, sid), 0, undefined, prefix), sid + ": same block as the whole-row read");
+          got["compact " + sid] = sha1457(block);
+        }
+      } finally {
+        closeDb(db);
+      }
+      for (const s of SPECS_1457) {
+        const ctx = { project, sessionId: s.sid, turn: 0, signal: new AbortController().signal, protocolVersion: "2025-06-18" };
+        const reply = await ctxResume.handler({}, ctx);
+        assert.equal(reply.isError, false);
+        got["resume " + s.sid] = sha1457(reply.text);
+      }
+      assert.deepEqual(got, GOLDEN_1457);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // The read cost, counted in rows, not ms (robust on a loaded runner). The block needs, from the table: prompt, decision and
+  // index rows, failing cmd/toolerr rows, one lookup per failing key, one row per edited path and the newest row. Every
+  // other row (a passing command, a repeat edit) can come from one index read in seq order. A statement whose plan reads
+  // only a covering index costs no table row; every row a statement that reads the table returns counts.
+  test("#1457 the state read touches only the table rows the block needs, with no sort step", async () => {
+    const spec = { sid: "s-1457-guard", seed: 7, turns: 60, perTurn: 50, cmds: 40, paths: 8, decisions: 6, fail: 0.04 };
+    const { root, project } = await store1457("guard", [spec]);
+    try {
+      const db = await openDb(project, { readOnly: true });
+      try {
+        const all = readSessionEvents(db, spec.sid);
+        const failing = all.filter((r) => (r.kind === "cmd" || r.kind === "toolerr") && r.ok !== 1);
+        const need = all.filter((r) => r.kind === "prompt" || r.kind === "decision" || r.kind === "index").length
+          + failing.length + new Set(failing.map((r) => r.key)).size
+          + new Set(all.filter((r) => r.kind === "edit").map((r) => r.path)).size + 1;
+        assert.ok(need * 4 < all.length, "the session is mostly rows the block does not need: " + need + " of " + all.length);
+
+        const runs = new Map(); // sql -> rows returned over all runs
+        const counted = (sql, n) => runs.set(sql, (runs.get(sql) ?? 0) + n);
+        const wrapStmt = (stmt, sql) => new Proxy(stmt, {
+          get(t, p) {
+            if (p === "all") return (...a) => { const v = t.all(...a); counted(sql, v.length); return v; };
+            if (p === "get") return (...a) => { const v = t.get(...a); counted(sql, v === undefined ? 0 : 1); return v; };
+            if (p === "iterate") return function* (...a) { for (const v of t.iterate(...a)) { counted(sql, 1); yield v; } };
+            const v = t[p];
+            return typeof v === "function" ? v.bind(t) : v;
+          },
+        });
+        const raw = new Proxy(db.raw, {
+          get(t, p) {
+            if (p === "prepare") return (sql) => wrapStmt(t.prepare(sql), sql);
+            const v = t[p];
+            return typeof v === "function" ? v.bind(t) : v;
+          },
+        });
+        const block = renderState(readStateRows({ ...db, raw }, spec.sid), 0);
+        assert.equal(block, renderState(all, 0), "same block");
+
+        let tableRows = 0;
+        const plans = [];
+        for (const [sql, n] of runs) {
+          const detail = db.raw.prepare("EXPLAIN QUERY PLAN " + sql).all().map((p) => p.detail);
+          plans.push(sql + "\n  " + detail.join("\n  "));
+          const onEvents = detail.filter((d) => d.includes(" events"));
+          if (onEvents.some((d) => !d.includes("COVERING INDEX"))) tableRows += n;
+        }
+        const plan = plans.join("\n");
+        assert.ok(!plan.includes("TEMP B-TREE"), "no sort step: the read walks one index in seq order\n" + plan);
+        assert.ok(!plan.includes("SCAN events"), "no scan of the whole table or index\n" + plan);
+        assert.ok(tableRows <= need, "table rows read " + tableRows + ", the block needs at most " + need + " (session " + all.length + ")\n" + plan);
+      } finally {
+        closeDb(db);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

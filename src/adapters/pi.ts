@@ -28,7 +28,7 @@ export interface PiHookOutput extends HookOutput {
 
 // pi 1.4.0 built-in tool names -> canonical names (D-HA-PI-NAMES-1, dist/core/tools name: "bash" / "read").
 // D-R38-PI-EDIT-1 (host audit pi-6): "edit" / "write" map to Edit / Write, so their tool_result is journaled as an edit.
-const NATIVE_TO_CANONICAL: Readonly<Record<string, string>> = { bash: "Bash", read: "Read", edit: "Edit", write: "Write" };
+const NATIVE_TO_CANONICAL: Readonly<Record<string, string>> = { bash: "Bash", read: "Read", edit: "Edit", write: "Write", skill: "Skill" }; // D-1450-PI-SKILL-1
 
 function record(v: unknown): Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
@@ -38,7 +38,13 @@ function readResult(p: Record<string, unknown>): ToolResultInfo {
   const text = p.content === undefined ? "" : typeof p.content === "string" ? p.content : JSON.stringify(p.content);
   const info: ToolResultInfo = { isError: p.isError === true, bytes: Buffer.byteLength(text), text };
   if (typeof p.exitCode === "number") info.exitCode = p.exitCode;
+  if (p.keep === true) info.keep = true; // D-R54-PI-META-1 (#1352): an excludeTools name stays as the host made it
   return info;
+}
+
+/** ADR-0026 (D-OMP-FIRE-1): OMP sends the Pi payload; the event names the agent omp, so its rows say omp. */
+export function decodeOmp(raw: unknown): CanonicalHookEvent {
+  return { ...decode(raw), agent: "omp" };
 }
 
 export function decode(raw: unknown): CanonicalHookEvent {
@@ -57,6 +63,7 @@ export function decode(raw: unknown): CanonicalHookEvent {
     if (typeof p.toolCallId === "string") ev.tool.callId = p.toolCallId;
   }
   if (row.event === "PostToolUse") ev.result = readResult(p);
+  if (p.ctxTools === false) ev.ctxTools = false; // D-1558-NO-CTX-TOOLS-1: the entry names a host that refused ROUTE_TOOLS
   if (typeof p.turn === "number") ev.turn = p.turn;
   return ev;
 }
@@ -80,7 +87,7 @@ function stdoutFor(ev: CanonicalHookEvent, d: Decision | undefined): HookOutput 
 // allow injects nothing: the native empty shape. Every other result carries the custom-role message fields.
 export function encode(ev: CanonicalHookEvent, d: Decision, _extra?: string): HookOutput | PiHookOutput {
   const out = stdoutFor(ev, d);
-  if (d?.kind === "allow") return out;
+  if (d?.kind === "allow" || d?.kind === "ask") return out; // D-1465-CC-ASK-1: ask rules come from Claude Code settings only
   return { stdout: out.stdout, exitCode: out.exitCode, role: PI_ROLE, content: out.stdout, timestamp: Date.now() };
 }
 

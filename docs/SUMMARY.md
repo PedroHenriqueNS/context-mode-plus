@@ -4,13 +4,13 @@ context-mode-plus is a public fork of [mksglu/context-mode](https://github.com/m
 
 ## Current status
 
-- Released: `2.1.7-plus.1` (2026-11-10), based on upstream `v2.1.7`. The 1.x line ended at `1.0.169-plus.3`.
-- Gate: 2,844 unit tests pass; the two Claude Code release-smoke cases fail on a machine with `claude` installed, as they do upstream. e2e: one case (`GP1/opencode-clientinfo-detect`) fails, reported as failing on upstream too. The paid live layer was not run.
+- Current: `2.2.23-plus.1` (2026-12-22), based on upstream `v2.2.23`; before it `2.1.7-plus.1` (2026-11-10). The 1.x line ended at `1.0.169-plus.3`.
+- Gate: 3,456 unit tests pass; the two Claude Code release-smoke cases fail on a machine with `claude` installed, as they do upstream. e2e: 206 pass and two GP1 cases fail, the same two on a clean `v2.2.23` tree ([CONVENTIONS.md](CONVENTIONS.md#testing)). The paid live layer was not run.
 - The owner's rules file reaches Claude Code through `@context-mode-usage.md` in `~/.claude/CLAUDE.md`, not through the plugin.
 
 ## Top priorities
 
-1. Install `2.1.7-plus.1` from this repo and confirm `/ctx-doctor` in a real session.
+1. Install `2.2.23-plus.1` from this repo, restart every open session (the database schema changes, see [PITFALLS.md](PITFALLS.md)) and confirm `/ctx-doctor` in a real session.
 2. Events journal retention (2.x never prunes it) — see [ROADMAP.md](ROADMAP.md).
 3. A cadence for merging upstream 2.x releases.
 

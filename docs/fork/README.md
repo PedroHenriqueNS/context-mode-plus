@@ -9,7 +9,7 @@ context-mode-plus is a fork of [mksglu/context-mode](https://github.com/mksglu/c
 | Claude Code plugin key | `context-mode@context-mode` | `context-mode@context-mode-plus` |
 | Other agents' ids (Codex, ZCode, …) | `context-mode@context-mode` | unchanged |
 | Plugin name (tool names) | `context-mode` | `context-mode` (unchanged: `mcp__plugin_context-mode_context-mode__*`) |
-| Version | `2.1.7` | `2.1.7-plus.N` |
+| Version | `2.2.23` | `2.2.23-plus.N` |
 | Update, doctor D1 tags, issue reports | upstream repo and npm | this repo |
 
 Install: `claude plugin marketplace add PedroHenriqueNS/context-mode-plus`, then `claude plugin install context-mode@context-mode-plus`. Update: `claude plugin marketplace update context-mode-plus && claude plugin update context-mode@context-mode-plus` (what `ctx_upgrade` prints). The fork is not published to npm.

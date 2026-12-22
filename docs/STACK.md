@@ -1,6 +1,6 @@
 # Stack
 
-Base: upstream context-mode 2.1.7. Upstream's own reference: [docs/architecture/](architecture/).
+Base: upstream context-mode 2.2.23. Upstream's own reference: [docs/architecture/](architecture/).
 
 ## Languages and runtime
 
@@ -8,7 +8,7 @@ Base: upstream context-mode 2.1.7. Upstream's own reference: [docs/architecture/
 |---|---|---|
 | Node.js | ≥ 24.15.0 (`engines`) | Runs the TypeScript in `src/` directly (type stripping); first version with `node:sqlite` unflagged. Owner's machine: 24.22 |
 | TypeScript | ^5.7 | `tsc --noEmit` only (type check); no compile step |
-| SQLite | `node:sqlite` | One `context.db` per project under `~/.context-mode`; FTS5 Porter + trigram tables |
+| SQLite | `node:sqlite` | One `context.db` per project under `~/.context-mode`, schema 12 (2.1.7 had 6); FTS5 Porter + trigram tables |
 
 No Bun and no native modules.
 
@@ -29,7 +29,7 @@ Everything is dev-only: `npm install` brings the build and test tooling, and the
 
 ## Build and release outputs
 
-`npm run build` = `node build/build.mjs --out release-out` (bundles, manifests, `SHA256SUMS`). A release writes the built Claude Code plugin to `plugins/claude-code/` and the marketplace files ([CONVENTIONS.md](CONVENTIONS.md#releases)).
+`npm run build:release` = `node build/build.mjs --out release-out` (bundles, manifests, `SHA256SUMS`). Plain `npm run build` is a stop script: it writes nothing and exits 1, so a 1.x self-upgrade that clones `main` ends there. A release writes the built Claude Code plugin to `plugins/claude-code/` and the marketplace files ([CONVENTIONS.md](CONVENTIONS.md#releases)).
 
 ## Distribution
 
@@ -46,5 +46,5 @@ Everything is dev-only: `npm install` brings the build and test tooling, and the
 | Integration | Version | Relationship |
 |---|---|---|
 | Claude Code | 2.1.x | Primary host: plugin hooks (`hooks/claude-code.json`) + MCP server |
-| RTK (rtk-ai/rtk) | 1.0.1 on the owner's machine | Separate Bash PreToolUse hook. v2 never rewrites Bash input, so they do not collide; v2's PostToolUse replace also shortens RTK's output over 4 KB (`CTX_REPLACE_TRIGGER_BYTES`). No RTK check in doctor |
-| Other agents (Codex, Gemini CLI, Qwen, Pi, OpenCode, Copilot CLI, Kiro, VS Code, ZCode) | — | Upstream adapters kept, not exercised by the owner |
+| RTK (rtk-ai/rtk) | 1.0.1 on the owner's machine | Separate Bash PreToolUse hook. v2 never rewrites Bash input, so they do not collide; v2's PostToolUse replace also shortens RTK's output over 4 KB (a constant). No RTK check in doctor |
+| Other agents (Codex, Gemini CLI, Qwen, Pi, OpenCode, Copilot CLI, Kiro, VS Code, ZCode, OMP) | — | Upstream adapters kept, not exercised by the owner |

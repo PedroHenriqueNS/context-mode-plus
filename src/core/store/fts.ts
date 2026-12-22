@@ -6,13 +6,14 @@
 // M2: ftsInsert returns the new id (D-M2-1); ftsQueryTimeline (ADR-0009 §8.1, DECISIONS-r9 M14-M18,
 // D-M2-3, D-M2-T3-1); rankTexts, the in-memory BM25 form selectChunksInMemory calls (impl/05 §5 step 2).
 import { CtxError } from "../contracts/errors.ts";
-import { DECISION_SOURCE, ECHO_MAX_BYTES, INDEX_WRITE_CHUNK, LABEL_PREVIEW_BYTES, MEMORY_LABEL_PREFIX, RECALL_QUERY_MAX_TERMS, RRF_K, SNIPPET_MAX_BYTES, SOURCE_HANDLE_MAX_DIGITS } from "../contracts/constants.ts";
+import { CHUNK_SPAN_SCAN_SHARE, DECISION_SOURCE, ECHO_MAX_BYTES, INDEX_WRITE_CHUNK, LABEL_PREVIEW_BYTES, MEMORY_LABEL_PREFIX, RECALL_QUERY_MAX_TERMS, RRF_K, SNIPPET_CODE_MAX_BYTES, SNIPPET_MAX_BYTES, SOURCE_HANDLE_MAX_DIGITS } from "../contracts/constants.ts";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { Chunk, DbHandle, Hit, ProjectContext, SearchScope, SourceRow, TimelineRow, UnitCandidate } from "../contracts/types.ts";
 import { withWrite } from "./db.ts";
+import { noteBet } from "./lost-bet.ts";
 import { FTS_TOKENIZE } from "./schema.ts";
 import { buildSnippet, snippetTerms } from "./snippet.ts";
-import { blankTokens } from "./words.ts";
+import { blankTokens, isCjkLetter } from "./words.ts";
 
 // The DB owns sources.id (AUTOINCREMENT, D-M1-4, D-M2-1).
 const INSERT_SOURCE = `
@@ -95,7 +96,8 @@ const INSERT_TRI = "INSERT INTO chunks_tri(rowid, body, title) VALUES (?, ?, ?)"
 const TRI_DELETE = "INSERT INTO chunks_tri(chunks_tri, rowid, body, title) SELECT 'delete', rowid, body, title FROM chunks";
 
 // The source fields a write stores. The id is the DB's own AUTOINCREMENT id; bytes_total and chunk_count come from the chunks.
-export type SourceDraft = Pick<SourceRow, "sessionId" | "worktree" | "agent" | "kind" | "label" | "createdAt">;
+// D-1507-READ-BACK-1: `bet` is the file key of a full Read to the model; the row's write notes the bet under its handle.
+export type SourceDraft = Pick<SourceRow, "sessionId" | "worktree" | "agent" | "kind" | "label" | "createdAt"> & { bet?: string };
 
 
 // impl/02 §9.1, impl/05 step 4, D-M2-1: one sources INSERT + chunk INSERTs, each withWrite holding at
@@ -127,7 +129,9 @@ export function reserveSource(db: DbHandle, src: SourceDraft, chunks: Chunk[]): 
       created_ts: src.createdAt,
       created_at: new Date(src.createdAt).toISOString(),
     }) as { id: number };
-    return Number(row.id);
+    const id = Number(row.id);
+    if (src.bet !== undefined) noteBet(h, src.sessionId, src.bet, sourceHandle(id)); // D-1507-READ-BACK-1: same transaction
+    return id;
   });
 }
 
@@ -165,17 +169,119 @@ export function insertChunks(db: DbHandle, id: number, src: SourceDraft, chunks:
     withWrite(db, (h) => {
       const ins = h.raw.prepare(INSERT_CHUNK);
       const tri = h.raw.prepare(INSERT_TRI);
+      let lo = Number.MAX_SAFE_INTEGER;
+      let hi = 0;
       for (const c of rows) {
         const title = c.title ?? "";
         const rid = ins.run(id, src.sessionId, src.worktree, src.agent, c.ord, c.text, title).lastInsertRowid;
         tri.run(rid, c.text, title);
+        const r = Number(rid);
+        if (r < lo) lo = r;
+        if (r > hi) hi = r;
       }
+      // D-1572-CHUNK-SPAN-1: the source row keeps the rowid span of its chunks (same transaction), for sourceChunkRows.
+      if (rows.length > 0 && hasChunkSpan(h.raw)) h.raw.prepare(CHUNK_SPAN_SET).run(lo, lo, hi, hi, id);
     });
   }
 }
 
-// The chunks a delete reaches: one source by id, every source with one label, or all of them.
-export type ChunkScope = { sourceId: number } | { label: string } | "all";
+// D-1572-CHUNK-SPAN-1 (#1572): source_id is UNINDEXED in the chunks FTS5 table, so `WHERE source_id = ?` reads every
+// chunk row of the store (a 17 B source took 69 ms next to 345,000 other chunks). A rowid range does not help: with no
+// MATCH, FTS5 still reads every row (12 ms for 90,000 rows, the same as no range); `rowid = ?` is one lookup. The sources
+// row keeps the rowid span of its chunks, and a read looks up each rowid of the span, keeps the rows that carry the
+// source id (batches of other sources may land inside the span) and uses them when they are as many as the source's
+// chunk_count. Otherwise (chunks that landed without the span, a store below version 12, a span wider than
+// 1/CHUNK_SPAN_SCAN_SHARE of the store) it reads by source id as before.
+const CHUNK_SPAN_SET = "UPDATE sources SET chunk_lo = min(coalesce(chunk_lo, ?), ?), chunk_hi = max(coalesce(chunk_hi, ?), ?) WHERE id = ?";
+const CHUNK_SPAN_OF = "SELECT chunk_lo AS lo, chunk_hi AS hi, chunk_count AS n, (SELECT coalesce(sum(chunk_count), 0) FROM sources) AS total FROM sources WHERE id = ?";
+const CHUNKS_IN_SPAN = `
+WITH RECURSIVE span(rid) AS (SELECT :lo UNION ALL SELECT rid + 1 FROM span WHERE rid < :hi)
+SELECT c.ord, c.body FROM span CROSS JOIN chunks c ON c.rowid = span.rid
+WHERE c.source_id = :id ORDER BY CAST(c.ord AS INTEGER)`;
+const CHUNKS_OF = "SELECT ord, body FROM chunks WHERE source_id = ? ORDER BY CAST(ord AS INTEGER)";
+const spanColumn = new WeakMap<DatabaseSync, boolean>();
+
+/** The store has the chunk span columns (version 12). An in-call open can leave a store below it (D-1457-INPROC-DEFER-4). */
+function hasChunkSpan(raw: DatabaseSync): boolean {
+  let has = spanColumn.get(raw);
+  if (has === undefined) {
+    has = raw.prepare("SELECT 1 AS x FROM pragma_table_info('sources') WHERE name = 'chunk_lo'").get() !== undefined;
+    spanColumn.set(raw, has);
+  }
+  return has;
+}
+
+/** D-1572-CHUNK-SPAN-1: the chunks of one source in ord order. */
+export function sourceChunkRows(raw: DatabaseSync, id: number): Array<{ ord: number; body: string }> {
+  if (hasChunkSpan(raw)) {
+    const span = raw.prepare(CHUNK_SPAN_OF).get(id) as { lo: number | null; hi: number | null; n: number; total: number } | undefined;
+    if (span !== undefined && span.lo !== null && span.hi !== null && (Number(span.hi) - Number(span.lo) + 1) * CHUNK_SPAN_SCAN_SHARE <= Number(span.total)) {
+      const rows = raw.prepare(CHUNKS_IN_SPAN).all({ lo: span.lo, hi: span.hi, id }) as unknown as Array<{ ord: number; body: string }>;
+      if (rows.length === Number(span.n)) return rows;
+    }
+  }
+  return raw.prepare(CHUNKS_OF).all(id) as unknown as Array<{ ord: number; body: string }>;
+}
+
+// #1595 D-1595-REINDEX-SUPERSEDE-1: a path or a URL names one document in its worktree. ctx_index of it again makes the
+// new text the text: an unchanged text in the same session keeps its source (accessed now), a changed one is stored and
+// the earlier sources of that document go once it has landed. Content labels may hold several texts and keep every one.
+const DOCUMENT_SOURCES = "SELECT id, label, session_id AS session, bytes_total AS bytes, chunk_count AS n FROM sources WHERE worktree = ? AND kind = ? ORDER BY id DESC";
+export interface DocumentSource { id: number; session: string; bytes: number; n: number; }
+
+/** The sources of every document of one kind in one worktree, by label, newest first. One pass over sources. */
+export function documentSources(raw: DatabaseSync, worktree: string, kind: "path" | "url"): Map<string, DocumentSource[]> {
+  const out = new Map<string, DocumentSource[]>();
+  for (const r of raw.prepare(DOCUMENT_SOURCES).all(worktree, kind) as unknown as Array<DocumentSource & { label: string }>) {
+    const row = { id: Number(r.id), session: r.session, bytes: Number(r.bytes), n: Number(r.n) };
+    const list = out.get(r.label);
+    if (list === undefined) out.set(r.label, [row]);
+    else list.push(row);
+  }
+  return out;
+}
+
+/** The source holds exactly these chunks: same bytes, same count, same text in the same order. */
+export function sameChunks(raw: DatabaseSync, src: DocumentSource, chunks: Chunk[]): boolean {
+  let bytes = 0;
+  for (const c of chunks) bytes += c.bytes;
+  if (src.bytes !== bytes || src.n !== chunks.length) return false;
+  const rows = sourceChunkRows(raw, src.id);
+  return rows.length === chunks.length && rows.every((r, i) => r.body === chunks[i].text);
+}
+
+/** An unchanged document keeps its source; it counts as used now (retention reads accessed_ts). */
+export function touchSource(db: DbHandle, id: number, now: number): void {
+  withWrite(db, (h) => { h.raw.prepare("UPDATE sources SET accessed_ts = ? WHERE id = ?").run(now, id); });
+}
+
+const SPAN_ROWS = "WITH RECURSIVE span(rid) AS (SELECT :lo UNION ALL SELECT rid + 1 FROM span WHERE rid < :hi) SELECT rid FROM span";
+const TRI_DELETE_SPAN = "INSERT INTO chunks_tri(chunks_tri, rowid, body, title) SELECT 'delete', c.rowid, c.body, c.title FROM (" + SPAN_ROWS + ") AS s CROSS JOIN chunks c ON c.rowid = s.rid WHERE c.source_id = :id";
+const CHUNK_DELETE_SPAN = "DELETE FROM chunks WHERE rowid IN (" + SPAN_ROWS + ") AND source_id = :id";
+
+/** Sources and their chunks leave the store in one transaction; a source with a chunk span is read by rowid. */
+export function dropSources(db: DbHandle, ids: readonly number[]): void {
+  if (ids.length === 0) return;
+  withWrite(db, (h) => {
+    for (const id of ids) {
+      let done = false;
+      if (hasChunkSpan(h.raw)) {
+        const span = h.raw.prepare(CHUNK_SPAN_OF).get(id) as { lo: number | null; hi: number | null; n: number; total: number } | undefined;
+        const units = h.raw.prepare("SELECT unit_lo AS lo FROM sources WHERE id = ?").get(id) as { lo: number | null } | undefined;
+        if (span !== undefined && span.lo !== null && span.hi !== null && units?.lo === null && (Number(span.hi) - Number(span.lo) + 1) * CHUNK_SPAN_SCAN_SHARE <= Number(span.total)) {
+          const at = { lo: span.lo, hi: span.hi, id };
+          h.raw.prepare(TRI_DELETE_SPAN).run(at);
+          done = Number(h.raw.prepare(CHUNK_DELETE_SPAN).run(at).changes) === Number(span.n);
+        }
+      }
+      if (!done) deleteChunkRows(h.raw, { sourceId: id });
+      h.raw.prepare("DELETE FROM sources WHERE id = ?").run(id);
+    }
+  });
+}
+
+// The chunks a delete reaches: one source by id, every source with one label, every source one session indexed, or all of them.
+export type ChunkScope = { sourceId: number } | { label: string } | { session: string } | "all";
 
 // The one place chunk text leaves the store: porter rows, trigram rows and line units go together (D-SEARCH-4).
 // Source rows stay with the caller. Returns the chunk rows deleted.
@@ -183,14 +289,29 @@ export function deleteChunkRows(raw: DatabaseSync, scope: ChunkScope): number {
   if (scope === "all") {
     raw.exec("INSERT INTO chunks_tri(chunks_tri) VALUES ('delete-all')");
     raw.exec("DELETE FROM line_units");
+    raw.exec("UPDATE sources SET unit_lo = NULL, unit_hi = NULL WHERE unit_lo IS NOT NULL");
+    if (hasChunkSpan(raw)) raw.exec("UPDATE sources SET chunk_lo = NULL, chunk_hi = NULL WHERE chunk_lo IS NOT NULL");
     return Number(raw.prepare("DELETE FROM chunks").run().changes);
   }
-  const [where, arg] = "sourceId" in scope
-    ? ["source_id = ?", scope.sourceId]
-    : ["source_id IN (SELECT id FROM sources WHERE label = ?)", scope.label];
+  // D-1527-PURGE-SESSION-1: the session form finds its sources by idx_sources_session.
+  const [where, arg, own] = "sourceId" in scope
+    ? ["source_id = ?", scope.sourceId, "id = ?"]
+    : "label" in scope
+      ? ["source_id IN (SELECT id FROM sources WHERE label = ?)", scope.label, "label = ?"]
+      : ["source_id IN (SELECT id FROM sources WHERE session_id = ?)", scope.session, "session_id = ?"];
   raw.prepare(TRI_DELETE + " WHERE " + where).run(arg);
   raw.prepare("DELETE FROM line_units WHERE " + where).run(arg);
+  raw.prepare("UPDATE sources SET unit_lo = NULL, unit_hi = NULL WHERE " + own).run(arg); // D-1401-UNITS-SPAN-1
+  if (hasChunkSpan(raw)) raw.prepare("UPDATE sources SET chunk_lo = NULL, chunk_hi = NULL WHERE " + own).run(arg); // D-1572-CHUNK-SPAN-1
   return Number(raw.prepare("DELETE FROM chunks WHERE " + where).run(arg).changes);
+}
+
+// D-1524-RETENTION-SET-1 (#1524): the same three deletes for every source whose id is in the temp table `gone`, one
+// pass per table. The { sourceId } form scans each table once per source (source_id is UNINDEXED), so a store with many
+// expired sources paid that scan many times. Retention runs these on its own connection (store/cleanup.ts, deferred.ts).
+export function setChunkDeletes(gone: string): string[] {
+  const where = " WHERE source_id IN (SELECT id FROM " + gone + ")";
+  return [TRI_DELETE + where, "DELETE FROM line_units" + where, "DELETE FROM chunks" + where];
 }
 
 // One source's chunks leave both tables (porter and trigram). Returns the chunk rows deleted.
@@ -257,7 +378,8 @@ function trigramMatch(q: string): string {
 }
 
 // Levenshtein distance with a cut-off: returns max + 1 when the distance is over max.
-function editDistance(a: string, b: string, max: number): number {
+// a and b are strings or code-point arrays (typoTerms passes an array only for a word with a letter outside the BMP).
+function editDistance(a: string | readonly string[], b: string | readonly string[], max: number): number {
   if (Math.abs(a.length - b.length) > max) return max + 1;
   let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
   for (let i = 1; i <= a.length; i++) {
@@ -317,10 +439,12 @@ function typoTerms(db: DbHandle, words: string[]): string[] | null {
   // (same candidates, same term order as one read per stem).
   const near = stmt(db.raw, "SELECT term, doc, length(term) AS n FROM chunks_vocab WHERE length(term) BETWEEN ? AND ?");
   const stems = queryStems(words.join(" "));
-  const miss = stems.map((stem) => has.get(stem) === undefined && [...stem].length >= TYPO_MIN_LEN);
+  // Lengths in code points: the length(term) window below counts characters, not UTF-16 units.
+  const lens = stems.map((stem) => [...stem].length);
+  const miss = stems.map((stem, i) => has.get(stem) === undefined && lens[i] >= TYPO_MIN_LEN);
   if (!miss.includes(true)) return null;
-  const lens = stems.filter((_, i) => miss[i]).map((stem) => stem.length);
-  const rows = near.all(Math.min(...lens) - TYPO_MAX_DIST, Math.max(...lens) + TYPO_MAX_DIST) as unknown as Array<{ term: string; doc: number; n: number }>;
+  const missLens = lens.filter((_, i) => miss[i]);
+  const rows = near.all(Math.min(...missLens) - TYPO_MAX_DIST, Math.max(...missLens) + TYPO_MAX_DIST) as unknown as Array<{ term: string; doc: number; n: number }>;
   let changed = false;
   const out: string[] = [];
   stems.forEach((stem, i) => {
@@ -329,10 +453,12 @@ function typoTerms(db: DbHandle, words: string[]): string[] | null {
       return;
     }
     let best: { term: string; d: number; doc: number } | null = null;
+    // A letter outside the BMP is two UTF-16 units but one character to length(term): compare code points then.
+    const a = stem.length === lens[i] ? stem : [...stem];
     for (const r of rows) {
       const n = Number(r.n);
-      if (n < stem.length - TYPO_MAX_DIST || n > stem.length + TYPO_MAX_DIST) continue;
-      const d = editDistance(stem, r.term, TYPO_MAX_DIST);
+      if (n < lens[i] - TYPO_MAX_DIST || n > lens[i] + TYPO_MAX_DIST) continue;
+      const d = editDistance(a, r.term.length === n ? r.term : [...r.term], TYPO_MAX_DIST);
       if (d > TYPO_MAX_DIST) continue;
       if (best === null || d < best.d || (d === best.d && (r.doc > best.doc || (r.doc === best.doc && r.term < best.term)))) {
         best = { term: r.term, d, doc: Number(r.doc) };
@@ -344,6 +470,35 @@ function typoTerms(db: DbHandle, words: string[]): string[] | null {
     }
   });
   return changed ? out.map((t) => `"${t.replaceAll('"', '""')}"*`) : null;
+}
+
+// #1584 D-1584-CJK-SHORT-1: unicode61 keeps a run of Han, kana or Hangul letters as one token, the porter pass matches
+// a term only as a token prefix, and the trigram pass needs 3+ letters: a 1-2 letter CJK word inside a run had no hit.
+// After both passes found nothing, one read of the chunk texts in scope takes those that hold such a word, in the
+// ranking's order (session, worktree, every word, newest source, ord) up to the page end. It runs only for a query
+// with such a word and no porter hit (26 ms on 20k chunks; the vocabulary read typo correction does costs more).
+const CJK_SCAN = `
+SELECT c.rowid AS rid, c.source_id AS source_id, c.session_id AS session_id, c.worktree AS worktree, c.ord AS ord,
+       (SELECT COUNT(*) FROM json_each(:words) w WHERE instr(c.body, w.value) > 0) = json_array_length(:words) AS full
+FROM chunks c JOIN sources s ON s.id = c.source_id
+WHERE EXISTS (SELECT 1 FROM json_each(:words) w WHERE instr(c.body, w.value) > 0)
+  AND (:scope <> 'session' OR c.session_id = :session_id)
+  AND (:scope <> 'worktree' OR c.worktree = :worktree)
+  AND (:source IS NULL OR s.label = :source)
+  AND (:ids IS NULL OR s.id IN (SELECT value FROM json_each(:ids)))
+  ${NOT_RAW}
+ORDER BY (c.session_id = :session_id) DESC, (c.worktree = :worktree) DESC, full DESC, c.source_id DESC, c.ord ASC
+LIMIT :cap`;
+
+/** The 1-2 letter search terms written only in CJK letters (the quoted terms of searchTerms, unquoted). */
+function cjkShortWords(terms: string[]): string[] {
+  const out: string[] = [];
+  for (const t of terms) {
+    const word = t.slice(1, -2).replaceAll('""', '"');
+    const cps = [...word];
+    if (cps.length <= 2 && cps.every((c) => isCjkLetter(c.codePointAt(0) as number))) out.push(word);
+  }
+  return out;
 }
 
 // D-BATCH-OWN-SOURCE-1: the next free serial n for labels "<prefix><n>" in this session (1 when none).
@@ -386,6 +541,11 @@ export function ftsQuery(
     const fixed = typoTerms(db, terms.map((t) => t.slice(1, -2).replaceAll('""', '"')));
     if (fixed !== null) pList = porter(fixed);
   }
+  // #1584 D-1584-CJK-SHORT-1: still no porter hit -> the chunks whose text holds a 1-2 letter CJK word of the query.
+  if (pList.length === 0) {
+    const words = cjkShortWords(terms);
+    if (words.length > 0) pList = stmt(db.raw, CJK_SCAN).all({ ...filter, words: JSON.stringify(words), cap: offset + limit }) as unknown as RankRow[];
+  }
   const tm = trigramMatch(q);
   const tList = tm === "" ? [] : (stmt(db.raw, TRI_RANK).all({ ...filter, match: tm }) as unknown as RankRow[]);
 
@@ -415,7 +575,7 @@ export function ftsQuery(
 }
 
 // Every chunk of the sources labelled `source` in scope, no MATCH (ADR-0009 §8.2: empty `queries`
-// with source:"decision" returns every decision row in scope). Order = the M19 rule without a score:
+// with source:"decision" returns every decision row in scope). D-HANDLE-SCOPE-2: `sourceIds` keeps only these rows. Order = the M19 rule without a score:
 // current session first, current worktree, newest source first, ord asc. Bodies are read for the
 // page rows only, as in QUERY.
 const LIST = `
@@ -426,6 +586,7 @@ WITH p AS (
   WHERE c.source_id IN (
     SELECT id FROM sources
     WHERE label = :source
+      AND (:ids IS NULL OR id IN (SELECT value FROM json_each(:ids)))
       AND (:scope <> 'session' OR session_id = :session_id)
       AND (:scope <> 'worktree' OR worktree = :worktree))
   ORDER BY (s.session_id = :session_id) DESC, (s.worktree = :worktree) DESC, c.source_id DESC, c.ord ASC
@@ -443,9 +604,11 @@ export function ftsListSource(
   sessionId: string,
   limit: number,
   offset: number,
+  sourceIds?: readonly number[],
 ): Hit[] {
   const rows = db.raw.prepare(LIST).all({
     source,
+    ids: sourceIds === undefined ? null : JSON.stringify(sourceIds),
     scope,
     session_id: sessionId,
     worktree: ctx.worktree,
@@ -468,7 +631,41 @@ export function ftsListSource(
 export function highlight(row: string, terms: string, maxBytes: number = SNIPPET_MAX_BYTES): string {
   const words = blankTokens(terms);
   const kept = words.filter((w) => !STOPWORDS.has(w.toLowerCase()));
-  return buildSnippet(row, snippetTerms(kept.length > 0 ? kept : words), maxBytes);
+  return buildSnippet(row, snippetTerms(kept.length > 0 ? kept : words), maxBytes, SNIPPET_CODE_MAX_BYTES, tokenMatches);
+}
+
+// #1523 (D-SEARCH-7): which words the store tokenizer matches for each term. A private in-memory table that the
+// process keeps holds the words as one row, one word per line; highlight() marks each token a term matches, and
+// the line of a mark is the word's index. A term is one quoted phrase. The FTS table reads its text from table c
+// (external content), so 'delete-all' empties it without a second tokenizer pass.
+let wordTable: { clear: StatementSync[]; ins: StatementSync[]; mark: StatementSync } | null = null;
+function tokenMatches(words: readonly string[], terms: readonly string[]): number[][] {
+  if (wordTable === null) {
+    const sqlite = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite") | undefined;
+    if (sqlite === undefined) throw new CtxError("NO_SQLITE");
+    const db = new sqlite.DatabaseSync(":memory:");
+    db.exec(`CREATE TABLE c(body); CREATE VIRTUAL TABLE w USING fts5(body, content='c', ${FTS_TOKENIZE})`);
+    wordTable = {
+      clear: [db.prepare("INSERT INTO w(w) VALUES ('delete-all')"), db.prepare("DELETE FROM c")],
+      ins: [db.prepare("INSERT INTO c(rowid, body) VALUES (1, ?)"), db.prepare("INSERT INTO w(rowid, body) VALUES (1, ?)")],
+      mark: db.prepare("SELECT highlight(w, 0, char(2), '') AS h FROM w WHERE w MATCH ?"),
+    };
+  }
+  const { clear, ins, mark } = wordTable;
+  const doc = words.join("\n");
+  for (const st of clear) st.run();
+  for (const st of ins) st.run(doc);
+  return terms.map((t) => {
+    const out: number[] = [];
+    const r = mark.get('"' + t.replaceAll('"', '""') + '"') as { h: string } | undefined;
+    if (r === undefined) return out;
+    for (let i = 0, line = 0; i < r.h.length; i++) {
+      const c = r.h.charCodeAt(i);
+      if (c === 10) line++;
+      else if (c === 2 && out[out.length - 1] !== line) out.push(line);
+    }
+    return out;
+  });
 }
 
 // ---- ctx_search sort:"timeline" (ADR-0009 §8.1 rules 2-6, DECISIONS-r9 M14-M18, D-M2-3, D-M2-T3-1) ----
@@ -500,6 +697,7 @@ WITH s AS (
   SELECT id, label, created_ts FROM sources
   WHERE created_ts > :after${TL_SCOPE}
     AND (:source IS NULL OR label = :source)
+    AND (:ids IS NULL OR id IN (SELECT value FROM json_each(:ids)))
     AND label <> :reserved
 )
 SELECT id, label, created_ts FROM s
@@ -516,7 +714,7 @@ SELECT source_id, body FROM chunks WHERE ord = 0 AND source_id IN (SELECT value 
 const TL_MORE = `
 SELECT EXISTS(SELECT 1 FROM events WHERE created_at > :after${TL_SCOPE} AND (:source IS NULL OR kind = :source))
     OR EXISTS(SELECT 1 FROM sources WHERE created_ts > :after${TL_SCOPE} AND (:source IS NULL OR label = :source)
-                 AND label <> :reserved) AS more`;
+                 AND (:ids IS NULL OR id IN (SELECT value FROM json_each(:ids))) AND label <> :reserved) AS more`;
 
 interface EventTlRow { seq: number; kind: string; key: string | null; path: string | null; body: string | null; created_at: number; }
 interface SourceTlRow { id: number; label: string; created_ts: number; }
@@ -542,6 +740,7 @@ function timelineOrder(a: TimelineRow, b: TimelineRow): number {
 // oldest `limit` rows left, extended to the end of its last timestamp group (rule 6). null returns the
 // newest page in scope (rule 7): the newest `limit` rows, extended to the start of its first timestamp
 // group, still oldest first; no row is newer, so `more` is false.
+// D-HANDLE-SCOPE-2: `sourceIds` keeps only these content rows (a handle names one source).
 export function ftsQueryTimeline(
   db: DbHandle,
   scope: SearchScope,
@@ -551,6 +750,7 @@ export function ftsQueryTimeline(
   after: number | null,
   source: string | undefined,
   memory: TimelineRow[],
+  sourceIds?: readonly number[],
 ): { rows: TimelineRow[]; more: boolean } {
   const filter = {
     scope,
@@ -559,6 +759,7 @@ export function ftsQueryTimeline(
     source: source ?? null,
   };
   const newest = after === null;
+  const only = { ids: sourceIds === undefined ? null : JSON.stringify(sourceIds) };
   const from = after ?? -1;
   const reserved = DECISION_SOURCE;
   const off = limit - 1;
@@ -576,7 +777,7 @@ export function ftsQueryTimeline(
     });
   }
 
-  const srcRows = db.raw.prepare(tlSources(newest)).all({ ...filter, after: from, off, reserved }) as unknown as SourceTlRow[];
+  const srcRows = db.raw.prepare(tlSources(newest)).all({ ...filter, ...only, after: from, off, reserved }) as unknown as SourceTlRow[];
   if (srcRows.length > 0) {
     const bodies = new Map<number, string>();
     const ids = JSON.stringify(srcRows.map((r) => Number(r.id)));
@@ -608,7 +809,7 @@ export function ftsQueryTimeline(
   const rows = merged.slice(0, end);
   if (rows.length === 0) return { rows, more: false };
   if (merged.length > end) return { rows, more: true };
-  const res = db.raw.prepare(TL_MORE).get({ ...filter, after: rows[rows.length - 1].ts, reserved }) as { more: number };
+  const res = db.raw.prepare(TL_MORE).get({ ...filter, ...only, after: rows[rows.length - 1].ts, reserved }) as { more: number };
   return { rows, more: Number(res.more) === 1 };
 }
 
@@ -675,8 +876,14 @@ export function pathLabel(p: string): string {
   return p.includes("\\") ? p.split("\\").join("/") : p;
 }
 
-function labelStored(db: DbHandle, label: string): boolean {
-  return stmt(db.raw, "SELECT 1 AS x FROM sources WHERE label = ? LIMIT 1").get(label) !== undefined;
+// D-SEARCH-SCOPE-PICK-1 (#1390): the rows a `source` value may name; scope "project" = every row of the db.
+export interface PickScope { scope: SearchScope; sessionId: string; worktree: string }
+const EVERY_ROW: PickScope = { scope: "project", sessionId: "", worktree: "" };
+const IN_SCOPE = "(:scope <> 'session' OR session_id = :session_id) AND (:scope <> 'worktree' OR worktree = :worktree)";
+const scopeArgs = (w: PickScope): { scope: string; session_id: string; worktree: string } => ({ scope: w.scope, session_id: w.sessionId, worktree: w.worktree });
+
+function labelStored(db: DbHandle, label: string, w: PickScope): boolean {
+  return stmt(db.raw, "SELECT 1 AS x FROM sources WHERE label = :label AND " + IN_SCOPE + " LIMIT 1").get({ label, ...scopeArgs(w) }) !== undefined;
 }
 
 /**
@@ -684,10 +891,10 @@ function labelStored(db: DbHandle, label: string): boolean {
  * it, else its forward-slash form (a backslash path from a Windows agent), else the argument as given.
  * ctx_purge uses this alone; ctx_search adds the id and "#" suffix forms in resolveSourceLabel.
  */
-export function storedLabel(db: DbHandle, source: string): string {
-  if (labelStored(db, source)) return source;
+export function storedLabel(db: DbHandle, source: string, w: PickScope = EVERY_ROW): string {
+  if (labelStored(db, source, w)) return source;
   const canon = pathLabel(source);
-  return canon !== source && labelStored(db, canon) ? canon : source;
+  return canon !== source && labelStored(db, canon, w) ? canon : source;
 }
 
 /** D-LABEL-HANDLE-1: what a `source` argument named: the label, the newest row id with it, and the other source
@@ -699,40 +906,51 @@ export interface SourcePick {
   other: { id: number; label: string } | null;
 }
 
-function newestId(db: DbHandle, label: string): number | null {
-  const row = stmt(db.raw, "SELECT id FROM sources WHERE label = ? ORDER BY id DESC LIMIT 1").get(label) as { id: number } | undefined;
+function newestId(db: DbHandle, label: string, w: PickScope): number | null {
+  const row = stmt(db.raw, "SELECT id FROM sources WHERE label = :label AND " + IN_SCOPE + " ORDER BY id DESC LIMIT 1").get({ label, ...scopeArgs(w) }) as { id: number } | undefined;
   return row === undefined ? null : Number(row.id);
 }
 
-function labelOfId(db: DbHandle, id: number): string | null {
-  const row = stmt(db.raw, "SELECT label FROM sources WHERE id = ?").get(id) as { label: string } | undefined;
+function labelOfId(db: DbHandle, id: number, w: PickScope): string | null {
+  const row = stmt(db.raw, "SELECT label FROM sources WHERE id = :id AND " + IN_SCOPE).get({ id, ...scopeArgs(w) }) as { label: string } | undefined;
   return row === undefined ? null : row.label;
+}
+
+function pickIn(db: DbHandle, source: string, suffix: boolean, w: PickScope): SourcePick {
+  const named = storedLabel(db, source, w);
+  const id = parseSourceHandle(source);
+  const own = newestId(db, named, w);
+  if (own !== null) {
+    // The collision note names the handle's source wherever it is stored (the bytes of D-LABEL-HANDLE-1 stay).
+    const otherLabel = id === null || id === own ? null : labelOfId(db, id, EVERY_ROW);
+    return { label: named, id: own, via: "label", other: otherLabel === null || otherLabel === named ? null : { id: id as number, label: otherLabel } };
+  }
+  if (id !== null) {
+    const label = labelOfId(db, id, w);
+    if (label !== null) return { label, id, via: "handle", other: null };
+  }
+  if (suffix) {
+    const prefix = named + LABEL_SUFFIX_SEP;
+    const rows = stmt(db.raw, "SELECT id, label FROM sources WHERE substr(label, 1, :n) = :prefix AND " + IN_SCOPE + " ORDER BY id DESC").all({ n: prefix.length, prefix, ...scopeArgs(w) }) as Array<{ id: number; label: string }>;
+    for (const r of rows) {
+      if (r.label.lastIndexOf(LABEL_SUFFIX_SEP) === named.length) return { label: r.label, id: Number(r.id), via: "suffix", other: null };
+    }
+  }
+  return { label: source, id: null, via: "none", other: null };
 }
 
 // D-LABEL-HANDLE-1 (replaces the order of D-CR3-HANDLE-1): the source a `source` argument names, in this order:
 // a stored label (either slash form, D-PATH-LABEL-1) - what the user typed wins -, then the short id of a stored
 // row, then (with `suffix`) a label without its "#<call id>" suffix (the newest such source). No match -> the
 // argument as given, id null. ctx_purge passes suffix false: a delete names one label exactly.
-export function pickSource(db: DbHandle, source: string, suffix = true): SourcePick {
-  const named = storedLabel(db, source);
-  const id = parseSourceHandle(source);
-  const own = newestId(db, named);
-  if (own !== null) {
-    const otherLabel = id === null || id === own ? null : labelOfId(db, id);
-    return { label: named, id: own, via: "label", other: otherLabel === null || otherLabel === named ? null : { id: id as number, label: otherLabel } };
+// D-SEARCH-SCOPE-PICK-1 (#1390): with `w`, that order runs inside the asked scope first, then over every row, so a
+// match in another scope never hides the one in this scope.
+export function pickSource(db: DbHandle, source: string, suffix = true, w: PickScope = EVERY_ROW): SourcePick {
+  if (w.scope !== "project") {
+    const here = pickIn(db, source, suffix, w);
+    if (here.via !== "none") return here;
   }
-  if (id !== null) {
-    const label = labelOfId(db, id);
-    if (label !== null) return { label, id, via: "handle", other: null };
-  }
-  if (suffix) {
-    const prefix = named + LABEL_SUFFIX_SEP;
-    const rows = stmt(db.raw, "SELECT id, label FROM sources WHERE substr(label, 1, ?) = ? ORDER BY id DESC").all(prefix.length, prefix) as Array<{ id: number; label: string }>;
-    for (const r of rows) {
-      if (r.label.lastIndexOf(LABEL_SUFFIX_SEP) === named.length) return { label: r.label, id: Number(r.id), via: "suffix", other: null };
-    }
-  }
-  return { label: source, id: null, via: "none", other: null };
+  return pickIn(db, source, suffix, EVERY_ROW);
 }
 
 /** D-LABEL-HANDLE-1: the one line a reply adds when a value is a label here and another source's handle. */
@@ -835,10 +1053,17 @@ export function insertUnits(db: DbHandle, sourceId: number, sessionId: string, u
     const from = start;
     withWrite(db, (h) => {
       const ins = h.raw.prepare("INSERT INTO line_units(body, source_id, session_id, ord) VALUES (?, ?, ?, ?)");
+      let lo = Number.MAX_SAFE_INTEGER;
+      let hi = 0;
       for (let i = from; i < end; i++) {
         const u = units[i] as { ord: number; body: string };
-        ins.run(u.body, sourceId, sessionId, u.ord);
+        const rid = Number(ins.run(u.body, sourceId, sessionId, u.ord).lastInsertRowid);
+        if (rid < lo) lo = rid;
+        if (rid > hi) hi = rid;
       }
+      // D-1401-UNITS-SPAN-1: the source row keeps the rowid span of its units (same transaction), for queryUnits.
+      h.raw.prepare("UPDATE sources SET unit_lo = min(coalesce(unit_lo, ?), ?), unit_hi = max(coalesce(unit_hi, ?), ?) WHERE id = ?")
+        .run(lo, lo, hi, hi, sourceId);
     });
     start = end;
   }
@@ -869,14 +1094,142 @@ export function recallQueryText(prompt: string): string {
   return [...(kept.size > 0 ? kept : all)].join(" ");
 }
 
+/** #1394: the newest sources id (0 when none); the unit recall boundary a compaction records. */
+export function readMaxSourceId(db: DbHandle): number {
+  const row = db.raw.prepare("SELECT COALESCE(MAX(id), 0) AS n FROM sources").get() as { n: number };
+  return Number(row.n);
+}
+
+// D-1504-RECALL-ROOM-1 (#1504): the bytes of the shortest unit line beyond its label: "@", " line ", "1" (ord 0),
+// ":\n", a body of one byte or more, and the line's newline.
+const UNIT_LINE_MIN_EXTRA = 12;
+
+// D-1504-RECALL-ROOM-1 (#1504): the clock check of a ranking with a deadline. node:sqlite has no interrupt or progress
+// handler, so the rank statement calls a JS function, and past the deadline it throws, which stops the statement.
+// SQLite calls it only for matches whose rowid is a multiple of RANK_CLOCK_EVERY (the OR stops at the cheap test), so
+// the check costs about one call per RANK_CLOCK_EVERY matches. The number is prime: a match pattern that repeats every
+// p lines still reaches a multiple of it unless p is one too.
+const RANK_CLOCK_FN = "ctx_rank_clock";
+const RANK_CLOCK_EVERY = 1021;
+const clocked = new WeakSet<DatabaseSync>();
+const rankClock = { deadline: Number.POSITIVE_INFINITY, stopped: false };
+const RANK_STOPPED = new Error("queryUnits: ranking past its deadline");
+
+function withRankClock(raw: DatabaseSync): void {
+  if (clocked.has(raw)) return;
+  raw.function(RANK_CLOCK_FN, { deterministic: false }, () => {
+    if (performance.now() <= rankClock.deadline) return 1;
+    rankClock.stopped = true;
+    throw RANK_STOPPED;
+  });
+  clocked.add(raw);
+}
+
+export interface UnitRankOpts {
+  room?: number; // bytes the recall block has left for unit lines; under the shortest unit line, no ranking
+  deadline?: number; // performance.now() time; a ranking past it gives no units (never a partial ranking)
+}
+
 /** One ranked query over this session's line units (any-word form); best first, -bm25 as the score. */
-export function queryUnits(db: DbHandle, sessionId: string, q: string, limit: number): UnitCandidate[] {
+export function queryUnits(
+  db: DbHandle, sessionId: string, q: string, limit: number, maxSourceId: number = Number.MAX_SAFE_INTEGER,
+  opts: UnitRankOpts = {},
+): UnitCandidate[] {
   const match = searchTerms(q).join(" OR ");
   if (match === "" || sessionId === "") return [];
-  const rows = db.raw.prepare(
-    "SELECT u.source_id AS source_id, u.ord AS ord, u.body AS body, -bm25(line_units) AS score, s.label AS label " +
-    "FROM line_units u JOIN sources s ON s.id = u.source_id " +
-    "WHERE line_units MATCH ? AND u.session_id = ? ORDER BY bm25(line_units) LIMIT ?",
-  ).all(match, sessionId, limit) as Array<{ source_id: number; ord: number; body: string; score: number; label: string }>;
-  return rows.map((r) => ({ sourceId: Number(r.source_id), ord: Number(r.ord), label: r.label, body: r.body, score: r.score }));
+  // #1394: maxSourceId keeps out units of outputs stored after the latest compaction (still in live context).
+  // D-1401-UNITS-SPAN-1 (#1401): the rank reads only the rowid span of this session's units (the sources rows keep
+  // each output's span), so other sessions' units outside it cost nothing, and a session with no units costs no query.
+  // D-1455-RECALL-RANK-1 (#1455): the rank reads the FTS index only (rowid and bm25), never a content row; recall then
+  // reads the content row only of the ranked rows inside this session's spans, checks session_id and the boundary on
+  // each, and stops at `limit`. The cost follows the limit, not the number of matches. bm25 takes its statistics from
+  // the whole table, so the scores and the top `limit` are the ones the store-wide query gave.
+  if (limit <= 0) return [];
+  // D-1504-RECALL-ROOM-1 (#1504): a deadline already past ranks nothing.
+  const { room, deadline } = opts;
+  if (deadline !== undefined && performance.now() >= deadline) return [];
+  const spans = stmt(db.raw,
+    "SELECT unit_lo AS lo, unit_hi AS hi, coalesce(length(CAST(label AS BLOB)), 0) AS lb FROM sources WHERE session_id = ? AND id <= ? AND unit_lo IS NOT NULL ORDER BY unit_lo",
+  ).all(sessionId, maxSourceId) as Array<{ lo: number; hi: number; lb: number }>;
+  // D-1504-RECALL-ROOM-1 (#1504): every unit line of this session is at least its shortest label plus
+  // UNIT_LINE_MIN_EXTRA bytes. With less room than that, pickUnits would take no unit, so the ranking is skipped.
+  if (room !== undefined) {
+    let shortest = Number.POSITIVE_INFINITY;
+    for (const sp of spans) shortest = Math.min(shortest, Number(sp.lb));
+    if (room < shortest + UNIT_LINE_MIN_EXTRA) return [];
+  }
+  const los: number[] = [];
+  const his: number[] = [];
+  for (const sp of spans) {
+    const lo = Number(sp.lo);
+    const hi = Number(sp.hi);
+    const end = his.length - 1;
+    if (end >= 0 && lo <= his[end] + 1) his[end] = Math.max(his[end], hi);
+    else { los.push(lo); his.push(hi); }
+  }
+  if (los.length === 0) return [];
+  const inSpan = (id: number): boolean => {
+    let a = 0;
+    let b = los.length - 1;
+    while (a <= b) {
+      const m = (a + b) >> 1;
+      if (id < los[m]) b = m - 1;
+      else if (id > his[m]) a = m + 1;
+      else return true;
+    }
+    return false;
+  };
+  if (deadline !== undefined) withRankClock(db.raw);
+  const rank = stmt(db.raw, deadline === undefined
+    ? "SELECT rowid AS id, -bm25(line_units) AS score FROM line_units WHERE line_units MATCH ? AND rowid BETWEEN ? AND ? ORDER BY bm25(line_units) LIMIT ?"
+    : "SELECT rowid AS id, -bm25(line_units) AS score FROM line_units WHERE line_units MATCH ? AND rowid BETWEEN ? AND ? AND (rowid % " + RANK_CLOCK_EVERY + " <> 0 OR " + RANK_CLOCK_FN + "()) ORDER BY bm25(line_units) LIMIT ?");
+  const rankAll = (window: number): Array<{ id: number; score: number }> | null => {
+    if (deadline === undefined) return rank.all(match, los[0], his[his.length - 1], window) as Array<{ id: number; score: number }>;
+    rankClock.deadline = deadline;
+    rankClock.stopped = false;
+    try {
+      return rank.all(match, los[0], his[his.length - 1], window) as Array<{ id: number; score: number }>;
+    } catch (err) {
+      if (rankClock.stopped) return null;
+      throw err;
+    } finally {
+      rankClock.deadline = Number.POSITIVE_INFINITY;
+      rankClock.stopped = false;
+    }
+  };
+  const unit = stmt(db.raw, "SELECT source_id, session_id, ord, body FROM line_units WHERE rowid = ?");
+  const labelOf = stmt(db.raw, "SELECT label FROM sources WHERE id = ?");
+  const labels = new Map<number, string>();
+  const read = new Map<number, UnitCandidate | null>();
+  const load = (id: number, score: number): UnitCandidate | null => {
+    const r = unit.get(id) as { source_id: number; session_id: string; ord: number; body: string } | undefined;
+    const sourceId = r === undefined ? 0 : Number(r.source_id);
+    if (r === undefined || r.session_id !== sessionId || sourceId > maxSourceId) return null;
+    let label = labels.get(sourceId);
+    if (label === undefined) {
+      label = (labelOf.get(sourceId) as { label: string } | undefined)?.label ?? "";
+      labels.set(sourceId, label);
+    }
+    return { sourceId, ord: Number(r.ord), label, body: r.body, score };
+  };
+  // The rank window starts at twice the limit and grows only when other sessions' rows inside the span fill it.
+  for (let window = limit * 2; ; window *= 4) {
+    const ranked = rankAll(window);
+    if (ranked === null) return []; // D-1504-RECALL-ROOM-1: past the deadline, no partial ranking
+    const out: UnitCandidate[] = [];
+    for (const r of ranked) {
+      const id = Number(r.id);
+      if (!inSpan(id)) continue;
+      let u = read.get(id);
+      if (u === undefined) {
+        u = load(id, r.score);
+        read.set(id, u);
+      }
+      if (u !== null) {
+        out.push(u);
+        if (out.length === limit) return out;
+      }
+    }
+    if (ranked.length < window) return out;
+  }
 }

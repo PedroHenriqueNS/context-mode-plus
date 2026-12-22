@@ -1,7 +1,8 @@
 // impl/03 §5, AS2, AS3: the one process-spawn path for sandboxed code. argv only, shell:false,
 // env supplied by the caller (buildChildEnv), raw uncapped Buffers, never rejects.
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, type ChildProcessByStdio } from "node:child_process";
 import path from "node:path";
+import type { Readable, Writable } from "node:stream";
 import { KILL_GRACE_MS, PIPE_DRAIN_MAX_MS, PIPE_EOF_GRACE_MS } from "../contracts/constants.ts";
 import { killTree } from "./kill.ts";
 import { findRuntime } from "./runtimes.ts";
@@ -21,6 +22,8 @@ export interface RunResult {
   killed: "timeout" | "cancel" | null;
   /** D-1337-EXIT-SETTLE-1: the child exited but a background process still held the pipes; the output is what arrived by then. */
   held?: boolean;
+  /** #1605 D-1605-BATCH-SIGNAL-1: the signal that ended a child that started (exitCode null); absent otherwise. */
+  exitSignal?: NodeJS.Signals;
 }
 
 const NOT_STARTED: RunResult = Object.freeze({ stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), exitCode: null, killed: null });
@@ -41,18 +44,22 @@ export function runProcess(argv: string[], o: RunOptions): Promise<RunResult> {
     const isWin = process.platform === "win32";
     const start = startArgv(argv);
     if (start === null) return resolve(NOT_STARTED);
-    let child: ChildProcessWithoutNullStreams;
+    let child: ChildProcessByStdio<Writable | null, Readable, Readable>;
     try {
+      // stdout and stderr are always pipes; stdin is a pipe only when there is input to write.
       child = spawn(start[0], start.slice(1), {
         cwd: o.cwd,
         env: o.env,
-        stdio: ["pipe", "pipe", "pipe"],
+        // D-1577-STDIN-NULL-1 (#1577): with no input the child's stdin is the null device, as in a terminal with
+        // `< /dev/null`. An ended pipe is a socket on Unix (libuv socketpair), and a tool that reads a readable stdin
+        // when given no path (rg searches stdin, not ./, when stdin is a file, FIFO or socket) found nothing.
+        stdio: [o.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
         shell: false,
         // Step 1: POSIX group leader so killTree's -pid reaches grandchildren.
         detached: !isWin,
         // DEVIATIONS D-M2-T4-2: #384/#1154 (GP4/windows-hide-console-on-spawn); no-op on POSIX.
         windowsHide: true,
-      });
+      }) as ChildProcessByStdio<Writable | null, Readable, Readable>;
     } catch {
       // Step 7 / D-M2-R3-3: spawn throws (not emits) on bad argv or Windows EINVAL; still never reject.
       return resolve(NOT_STARTED);
@@ -71,7 +78,7 @@ export function runProcess(argv: string[], o: RunOptions): Promise<RunResult> {
     const kill = (): void => {
       if (child.pid !== undefined) killTree(child.pid);
       // The direct child may already be gone while a survivor holds the pipes: bound the wait.
-      if (stopTimer === undefined) stopTimer = setTimeout(() => finishHeld(), KILL_GRACE_MS);
+      if (stopTimer === undefined) stopTimer = setTimeout(() => finishHeld(true), KILL_GRACE_MS);
     };
     const onAbort = (): void => {
       if (killedBy !== null || settled) return;
@@ -85,7 +92,7 @@ export function runProcess(argv: string[], o: RunOptions): Promise<RunResult> {
       kill();
     }, o.timeoutMs);
 
-    const settle = (exitCode: number | null): void => {
+    const settle = (exitCode: number | null, exitSignal: NodeJS.Signals | null = null): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -99,20 +106,30 @@ export function runProcess(argv: string[], o: RunOptions): Promise<RunResult> {
         exitCode,
         killed: killedBy,
         ...(held ? { held: true } : {}),
+        ...(exitCode === null && exitSignal !== null && killedBy === null ? { exitSignal } : {}),
       });
     };
     // D-1337-EXIT-SETTLE-1 (#1337): the pipes did not end in time. What arrived is kept whole, the pipes are
     // destroyed, and the process group is killed so a survivor cannot hold them (POSIX: the group outlives its leader).
-    const finishHeld = (): void => {
+    // D-R59-D5-DRAIN-1: a timer that fires after a loop stall has not seen the pipes yet (timers run before poll), so the
+    // cut waits one poll phase (setImmediate): the bytes the pipes already hold are read first. A chunk read in that poll
+    // restarted the grace (bump), so the idle cut stands down; the drain cap and the kill cut (force) still go on.
+    const finishHeld = (force = false): void => {
       if (settled) return;
-      held = exited && killedBy === null;
-      child.stdout.destroy();
-      child.stderr.destroy();
-      if (child.pid !== undefined) killTree(child.pid);
-      settle(child.exitCode);
+      const seen = chunkCount;
+      setImmediate(() => {
+        if (settled || (!force && chunkCount !== seen)) return;
+        held = exited && killedBy === null && !(child.stdout.readableEnded && child.stderr.readableEnded);
+        child.stdout.destroy();
+        child.stderr.destroy();
+        if (child.pid !== undefined) killTree(child.pid);
+        settle(child.exitCode, child.signalCode);
+      });
     };
     // A data chunk restarts the idle grace, so a large output that is still flowing is not cut.
+    let chunkCount = 0;
     const bump = (): void => {
+      chunkCount++;
       if (!exited || settled) return;
       clearTimeout(graceTimer);
       graceTimer = setTimeout(finishHeld, PIPE_EOF_GRACE_MS);
@@ -121,22 +138,24 @@ export function runProcess(argv: string[], o: RunOptions): Promise<RunResult> {
     child.stdout.on("data", (chunk: Buffer) => { stdoutChunks.push(chunk); bump(); });
     child.stderr.on("data", (chunk: Buffer) => { stderrChunks.push(chunk); bump(); });
     // DEVIATIONS D-M2-T4-3: "close" (exit + stdio drained), so no tail bytes are lost.
-    child.on("close", (code: number | null) => settle(code));
+    child.on("close", (code: number | null, sig: NodeJS.Signals | null) => settle(code, sig));
     // D-1337-EXIT-SETTLE-1: "exit" starts a short bounded drain; "close" inside it settles at once.
     child.on("exit", () => {
       if (settled) return;
       exited = true;
       graceTimer = setTimeout(finishHeld, PIPE_EOF_GRACE_MS);
-      drainTimer = setTimeout(finishHeld, PIPE_DRAIN_MAX_MS);
+      drainTimer = setTimeout(() => finishHeld(true), PIPE_DRAIN_MAX_MS);
     });
     // Step 7: spawn-level failure (ENOENT argv[0], missing cwd) resolves, never rejects.
     child.on("error", () => settle(null));
 
     // A child that exits before reading stdin makes the write fail with EPIPE; the exit result
     // already carries the outcome, so the stdin stream error is not a second result.
-    child.stdin.on("error", () => {});
-    if (o.stdin !== undefined) child.stdin.write(o.stdin);
-    child.stdin.end();
+    if (child.stdin !== null) {
+      child.stdin.on("error", () => {});
+      if (o.stdin !== undefined) child.stdin.write(o.stdin);
+      child.stdin.end();
+    }
 
     if (o.signal.aborted) onAbort();
     else o.signal.addEventListener("abort", onAbort, { once: true });

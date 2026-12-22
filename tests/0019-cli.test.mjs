@@ -5,6 +5,7 @@ import { after, before, describe, test } from "node:test";
 import { SETUP_NODE } from "../src/setup/registry.ts"; // D-STABLE-NODE-1
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -162,8 +163,23 @@ describe("ADR-0019 cli", () => {
       writeFileSync(pre, "Object.defineProperty(process, 'version', { value: 'v23.9.0' });");
       const r = run(s, ["setup", "--yes", "--agents", "codex"], { env: { NODE_OPTIONS: `--require ${pre}` } });
       assert.equal(r.status, 1, r.stderr);
-      assert.equal(r.stderr, "context-mode: Context Mode needs Node 24.15.0 or newer; you have v23.9.0. Fix: nvm install 24, or install it from https://nodejs.org.\n");
+      assert.equal(r.stderr, `context-mode: Context Mode needs Node 24.15.0 or newer; you have v23.9.0 (${process.execPath}). Fix: nvm install 24, or install it from https://nodejs.org; put it first on PATH, then restart the agent.\n`);
       assert.doesNotMatch(r.stdout + r.stderr, /tools\/list|rolled back|rollback/);
+      assert.equal(readFileSync(f, "utf8"), CODEX_V1);
+    });
+
+    // #1485 (2.2.14, win32, node v22.19.0): "context-mode doctor --agents codex" filed a setup FAIL report with an empty
+    // agents table. Doctor on a Node below 24.15.0 says the same one NODE_TOO_OLD line as setup (D-NODE-OLD-1), exit 1,
+    // no agent rows, no report and no issue hint, and reads or writes nothing.
+    test("[#1485] cli: doctor on Node v22.19.0 prints one NODE_TOO_OLD line, no agent rows and no report", (t) => {
+      const s = sandbox(t);
+      const f = codexHome(s);
+      const pre = path.join(s.root, "oldnode.cjs");
+      writeFileSync(pre, "Object.defineProperty(process, 'version', { value: 'v22.19.0' });");
+      const r = run(s, ["doctor", "--agents", "codex"], { env: { NODE_OPTIONS: `--require ${pre}` } });
+      assert.equal(r.status, 1, r.stderr);
+      assert.equal(r.stderr, `context-mode: Context Mode needs Node 24.15.0 or newer; you have v22.19.0 (${process.execPath}). Fix: nvm install 24, or install it from https://nodejs.org; put it first on PATH, then restart the agent.\n`);
+      assert.equal(r.stdout, "");
       assert.equal(readFileSync(f, "utf8"), CODEX_V1);
     });
 
@@ -228,7 +244,7 @@ describe("ADR-0019 cli", () => {
           assert.equal(r.status, 2, n);
           assert.ok(r.stderr.includes(`${h.name} is not a supported host today.`), r.stderr);
           assert.ok(r.stderr.includes("Setup writes nothing for it."), r.stderr);
-          assert.ok(r.stderr.includes("Supported agents: claude-code, codex, gemini, qwen, copilot-cli, vscode, kiro, zcode, pi, opencode"), r.stderr);
+          assert.ok(r.stderr.includes("Supported agents: claude-code, codex, gemini, qwen, copilot-cli, vscode, kiro, zcode, pi, opencode, omp"), r.stderr);
           assert.equal(r.stderr.includes("unknown agent"), false, r.stderr);
           assert.deepEqual(snapshot(s.home), before, n);
         }
@@ -406,12 +422,82 @@ describe("ADR-0019 cli", () => {
 
     // ---------- upgrade ----------
 
+    /** #1601: what npm i -g leaves: a copy of the package with its version and a SHA256SUMS over every file (as build/hash.mjs). */
+    function npmRoot(s, version) {
+      const root = path.join(s.root, "npmroot");
+      const dir = path.join(root, "context-mode");
+      cpSync(s.pkg, dir, { recursive: true });
+      writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "context-mode", version, type: "module" }));
+      const lines = [];
+      const walk = (d, pre) => {
+        for (const e of readdirSync(d, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+          const rel = pre === "" ? e.name : `${pre}/${e.name}`;
+          if (e.isDirectory()) walk(path.join(d, e.name), rel);
+          else lines.push(`${createHash("sha256").update(readFileSync(path.join(d, e.name))).digest("hex")}  ${rel}`);
+        }
+      };
+      walk(dir, "");
+      writeFileSync(path.join(dir, "SHA256SUMS"), lines.join("\n") + "\n");
+      fakeBin(s, "npm", `echo "npm $*" >> "$LOG"\nif [ "$1" = root ]; then echo "${root}"; fi\nexit 0`);
+      return dir;
+    }
+
+    // #1600 D-1600-UPGRADE-NODE-1: upgrade on a Node below the floor says the one NODE_TOO_OLD line before npm runs, as
+    // setup and doctor do (D-NODE-OLD-1); the working install stays.
+    test("[#1600] cli/upgrade on Node v23.9.0 prints one NODE_TOO_OLD line and runs no npm", (t) => {
+      const s = sandbox(t);
+      fakeBin(s, "npm", `echo "npm $*" >> "$LOG"\nexit 0`);
+      const pre = path.join(s.root, "oldnode.cjs");
+      writeFileSync(pre, "Object.defineProperty(process, 'version', { value: 'v23.9.0' });");
+      const r = run(s, ["upgrade", "--yes"], { env: { NODE_OPTIONS: `--require ${pre}` } });
+      assert.equal(r.status, 1, r.stderr);
+      assert.equal(r.stderr, `context-mode: Context Mode needs Node 24.15.0 or newer; you have v23.9.0 (${process.execPath}). Fix: nvm install 24, or install it from https://nodejs.org; put it first on PATH, then restart the agent.\n`);
+      assert.equal(existsSync(s.env.LOG), false, "npm never ran");
+    });
+
+    // #1601 D-1601-UPGRADE-READBACK-1: upgrade reads back what npm installed. An older version than the one that ran (a
+    // lagging mirror) on the same channel is a FAIL that names both versions and the way back, and runs no repair.
+    test("[#1601] cli/upgrade: npm installing an older version than the one that ran is a FAIL with the way back, no repair", { skip: process.platform === "win32" && "fake npm is an sh script" }, (t) => {
+      const s = sandbox(t);
+      const f = codexHome(s);
+      writeFileSync(path.join(s.pkg, "package.json"), JSON.stringify({ name: "context-mode", version: "2.2.22", type: "module" }));
+      npmRoot(s, "2.2.20");
+      const r = run(s, ["upgrade", "--yes"]);
+      assert.equal(r.status, 1, r.stdout + r.stderr);
+      assert.ok(r.stderr.includes("FAIL upgrade: npm i -g context-mode@latest installed 2.2.20, older than the 2.2.22 that ran. Fix: npm i -g context-mode@2.2.22"), r.stderr);
+      assert.equal(readFileSync(f, "utf8"), CODEX_V1, "no repair ran");
+    });
+
+    // #1601: a torn install (a file gone or changed after npm exited 0) fails its SHA256SUMS: FAIL, no repair.
+    test("[#1601] cli/upgrade: an install that does not match its SHA256SUMS is a FAIL, no repair", { skip: process.platform === "win32" && "fake npm is an sh script" }, (t) => {
+      const s = sandbox(t);
+      const f = codexHome(s);
+      const dir = npmRoot(s, "2.0.1");
+      rmSync(path.join(dir, "hook.mjs"));
+      const r = run(s, ["upgrade", "--yes"]);
+      assert.equal(r.status, 1, r.stdout + r.stderr);
+      assert.ok(r.stderr.includes(`FAIL upgrade: ${dir} does not match its SHA256SUMS after npm i -g context-mode@latest. Fix: npm i -g context-mode@latest`), r.stderr);
+      assert.equal(readFileSync(f, "utf8"), CODEX_V1, "no repair ran");
+    });
+
+    // #1600: upgrade names the version it replaces and the one it installed; a repair that fails names the way back.
+    test("[#1600] cli/upgrade: names old -> new, and a failed repair prints the reinstall of the old version", { skip: process.platform === "win32" && "fake npm is an sh script" }, (t) => {
+      const s = sandbox(t);
+      codexHome(s);
+      npmRoot(s, "2.0.1");
+      const ok = run(s, ["upgrade", "--yes"]);
+      assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+      assert.ok(ok.stderr.includes("context-mode 2.0.0 -> 2.0.1"), ok.stderr);
+      const bad = run(s, ["upgrade", "--yes"], { env: { CM_FAKE_BROKEN: "1" } });
+      assert.equal(bad.status, 1, bad.stdout + bad.stderr);
+      assert.ok(bad.stderr.includes("To go back to 2.0.0: npm i -g context-mode@2.0.0"), bad.stderr);
+    });
+
     test("[M7] cli/upgrade: npm i -g context-mode@<tag>, then the new package runs setup --repair", { skip: process.platform === "win32" && "fake npm is an sh script" }, (t) => {
       const s = sandbox(t);
       const f = codexHome(s);
       const root = path.join(s.root, "npmroot");
-      cpSync(s.pkg, path.join(root, "context-mode"), { recursive: true });
-      fakeBin(s, "npm", `echo "npm $*" >> "$LOG"\nif [ "$1" = root ]; then echo "${root}"; fi\nexit 0`);
+      npmRoot(s, "2.0.0");
       const dry = run(s, ["upgrade", "--dry-run", "--tag", "next"]);
       assert.equal(dry.status, 0, dry.stderr);
       assert.match(dry.stdout, /npm i -g context-mode@next/);
@@ -459,6 +545,53 @@ describe("ADR-0019 cli", () => {
       assert.match(report, /fingerprint: [0-9a-f]{12}/);
       assert.match(report, /codex/);
       assert.match(r.stderr, /gh issue create --repo PedroHenriqueNS\/context-mode-plus/);
+    });
+
+    // #1527 (@MCPObservatory): a config file that does not parse put the parser's quote of the file into the debug report,
+    // and that quote can hold a secret value (ADR-0014 §3: error text never carries a secret). The report goes to a public
+    // issue, so the reason keeps the parser's words and no file text (D-1527-PARSE-QUOTE-1) and still names the file that broke.
+    test("[#1527] cli/report-masks-secrets: setup and doctor --debug never print the secret value a broken config quotes", (t) => {
+      const s = sandbox(t);
+      const secret = "QzWvKpLmRtYu7781xN";
+      const f = path.join(s.home, ".kiro", "settings", "mcp.json");
+      mkdirSync(path.dirname(f), { recursive: true });
+      writeFileSync(f, `{\n  "mcpServers": { "x": { "env": { "API_KEY": ${secret} } } }\n}\n`);
+      const doctor = run(s, ["doctor", "--agents", "kiro", "--debug"]);
+      assert.equal(doctor.status, 1, doctor.stdout + doctor.stderr);
+      assert.match(doctor.stderr, /# context-mode doctor report/, doctor.stderr);
+      const setup = run(s, ["setup", "--yes", "--agents", "kiro", "--debug"]);
+      assert.equal(setup.status, 1, setup.stdout + setup.stderr);
+      const dir = path.join(s.home, ".context-mode", "reports");
+      const report = readFileSync(path.join(dir, readdirSync(dir)[0]), "utf8");
+      for (const text of [report, doctor.stderr]) assert.match(text, /\.kiro[\\/]settings[\\/]mcp\.json does not parse/, text);
+      for (const [where, text] of [["setup report file", report], ["setup stderr", setup.stderr], ["setup stdout", setup.stdout],
+        ["doctor stderr", doctor.stderr], ["doctor stdout", doctor.stdout]]) {
+        for (let i = 0; i + 4 <= secret.length; i++) {
+          assert.ok(!text.includes(secret.slice(i, i + 4)), `${where} quotes "${secret.slice(i, i + 4)}" of the secret:\n${text}`);
+        }
+      }
+      assert.equal(readFileSync(f, "utf8").includes(secret), true, "a file that does not parse is left as is");
+    });
+
+    // #1429: a lock held by another live run is a state, not a bug. The Fix line names the real step (setup --repair
+    // takes the same lock and fails the same way), and the report names the lock cause, not an empty "FAIL: run".
+    test("[#1429] cli/lock-held: the Fix line names the holder, never --repair; the report is not an empty FAIL: run", (t) => {
+      const s = sandbox(t);
+      const f = codexHome(s);
+      const lock = path.join(s.home, ".context-mode", "setup.lock");
+      mkdirSync(path.dirname(lock), { recursive: true });
+      writeFileSync(lock, JSON.stringify({ pid: process.pid, runId: "other", startedAt: Date.now() }));
+      fakeBin(s, "gh", `echo "gh $*" >> "$LOG"\nexit 0`);
+      for (const args of [["setup", "--yes", "--agents", "codex"], ["setup", "--repair", "--yes"]]) {
+        const r = run(s, args);
+        assert.equal(r.status, 1, r.stdout + r.stderr);
+        assert.equal(readFileSync(f, "utf8"), CODEX_V1, "nothing written");
+        assert.match(r.stderr, /Fix: /, r.stderr);
+        assert.ok(!r.stderr.includes("--repair"), `no --repair loop: ${r.stderr}`);
+        assert.ok(r.stderr.includes(`pid ${process.pid}`), `names the holder: ${r.stderr}`);
+        assert.ok(!r.stderr.includes("FAIL: run"), `no empty FAIL: run report: ${r.stderr}`);
+      }
+      assert.ok(existsSync(lock), "the live holder's lock is kept");
     });
 
     test("[M7] cli/report-server-closes-stdin: a server that closes its input is a FAIL row with a report, not a crash (D-CLI-EPIPE-1)", (t) => {
@@ -669,6 +802,8 @@ describe("ADR-0019 cli", () => {
     });
 
     // OPEN-ITEMS H8: a wrapper first on PATH (claude-worktree shim) is skipped; doctor names the claude it ran.
+    // #1335: the bin line names the PATH file that passed the check (bin/claude), not its realpath, so a
+    // multi-call launcher (mise shim) keeps argv[0] "claude".
     test("[H8] cli/doctor-bin: setup and doctor skip a claude shim first on PATH and print the real binary they used", { skip: process.platform === "win32" && "fake agent CLIs are sh scripts" }, (t) => {
       const s = sandbox(t);
       const pkg = path.join(s.root, "npm", "lib", "node_modules", "@anthropic-ai", "claude-code");
@@ -687,7 +822,7 @@ describe("ADR-0019 cli", () => {
       assert.equal(r.status, 0, r.stderr + r.stdout);
       const d = run(s, ["doctor", "--agents", "claude-code"], { env });
       assert.equal(d.status, 0, d.stderr + d.stdout);
-      assert.match(d.stdout, new RegExp(`claude-code\\s+PASS\\s+checked: .*; bin: ${realpathSync(real).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "m"));
+      assert.match(d.stdout, new RegExp(`claude-code\\s+PASS\\s+checked: .*; bin: ${path.join(s.bin, "claude").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "m"));
       assert.equal(existsSync(path.join(s.root, "shim-ran")), false, "the shim never ran");
     });
 

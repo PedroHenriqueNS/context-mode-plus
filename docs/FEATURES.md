@@ -2,6 +2,15 @@
 
 > **Describes the 1.x fork (`1.0.169-plus.3`).** In 2.x the tools are `ctx_execute` (with `file`), `ctx_batch`, `ctx_index` (with `url`), `ctx_search`, `ctx_resume`, `ctx_stats`, `ctx_doctor`, `ctx_upgrade`, `ctx_purge` ([tools.md](tools.md)). What happened to each fork feature: [ROADMAP.md](ROADMAP.md#phase-2--rebase-on-upstream-2x--217-plus1-2026-11-10).
 
+## What the 2.2.23 base adds — `2.2.23-plus.1`
+
+- **OMP (oh-my-pi)** is the 11th supported agent ([install/omp.md](install/omp.md)); kept as upstream ships it, not exercised by the owner.
+- **Search and store:** indexing the same path or URL again replaces the old text; short CJK words and typos are found; retention also runs while another session of the project is open; a source handle (`s1a`) limits `ctx_search`, the timeline and `ctx_purge` to that source.
+- **Hooks:** a failed host tool call is journalled (`PostToolUseFailure`), large outputs are stored in pieces after the reply, and the Read deny shows a literal `ctx_execute` call.
+- **Setup:** a rollback or `--remove` undoes the marketplace it added. In the fork that is `context-mode-plus`, never the user's upstream marketplace.
+- **Fork, unchanged:** `ctx_search` with `sort: "timeline"` and no cursor returns the newest page; it now also works inside one source handle.
+- `ctx_index` with `url` identifies itself with this repo's address in its User-Agent (upstream's names its own).
+
 Upstream features first (inherited unchanged unless noted), then fork features. Release history: [fork/CHANGELOG.md](fork/CHANGELOG.md).
 
 ## Upstream (inherited)

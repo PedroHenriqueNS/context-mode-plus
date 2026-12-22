@@ -4,9 +4,11 @@
 import {
   INTERNAL_ERROR_LINE, OC_ANY_RESOURCE, OC_LEGACY_SHELL_ACTION, OC_READ_ACTION, OC_SHELL_ACTION, OC_WEBFETCH_ACTION, PLUGIN_ID,
 } from "../core/contracts/constants.ts";
+import { READ_TOOL_NAME, SHELL_TOOL_NAMES } from "../adapters/opencode.ts";
 import { CtxError } from "../core/contracts/errors.ts";
 import type { HookOutput, HostPermission, ProjectContext, ToolContext, ToolReply } from "../core/contracts/types.ts";
 import { handleHook } from "../core/hooks/dispatch.ts";
+import { closeHookDbs, hookDbs, withHookDbs } from "../core/hooks/spool.ts";
 import { isShellLanguage } from "../core/policy/decide.ts";
 import { parseShell } from "../core/policy/parse.ts";
 import { ownJournal } from "../core/journal/own-call.ts";
@@ -25,6 +27,17 @@ export interface OpenCodeApp {
   /** D-1331-OC-PERM-1: the host permission check; it rejects on deny. Absent = the 1.19 `toolCtx.ask` path. */
   assert?: (req: PermissionRequest, toolCtx: OpenCodeToolCtx) => Promise<void>;
   permission?: HostPermission;
+  /** OpenCode 1.19 PluginInput.client (@opencode-ai/plugin 1.19.6): app.log writes the OpenCode server log. */
+  client?: OpenCodeClient;
+  /** D-1482-OC1-UPDATE-1: the loader that called the entry, `server` = 1 (1.19), `setup` = 2; ctx_upgrade and doctor D1 name its update line. */
+  hostMajor?: number;
+  /** #1516 D-1516-INPROC-HOOKDB-1: OpenCode 2's dispose runs this, which closes the store handles of this load. */
+  onDispose?(close: () => Promise<unknown>): void;
+}
+
+/** The SDK client part this file uses (D-1477-INPROC-STDERR-1). */
+export interface OpenCodeClient {
+  app?: { log?(options: { body: { service: string; level: "warn"; message: string } }): unknown };
 }
 
 /** The tool call context OpenCode passes to a plugin tool (1.19: sessionID, abort, ask; 2.x: agent, messageID, callID). */
@@ -102,7 +115,8 @@ export interface OpenCodeToolDef {
   execute(args: unknown, toolCtx: OpenCodeToolCtx): Promise<string>;
 }
 
-interface ToolInput { tool?: string; sessionID?: string; callID?: string; args?: unknown }
+/** agentID/agentTools: set by the 2.x bridge for a subagent only (#1348); 1.19 never sends them. */
+interface ToolInput { tool?: string; sessionID?: string; callID?: string; args?: unknown; agentID?: string; agentTools?: string[] }
 interface TextPart { type?: string; text?: string }
 interface BusEvent { type?: string; properties?: { part?: { type?: string; sessionID?: string } } }
 
@@ -117,12 +131,28 @@ export async function setupLegacy(app: OpenCodeApp) {
   const turns = new Map<string, number>(); // sessionID -> turn, counted by chat.message
   const payloads = new Map<string, Promise<string>>(); // sessionID -> fixed system payload (§4.6 step 4)
 
-  const call = (raw: Record<string, unknown>): Promise<HookOutput> =>
-    handleHook(AGENT, { ...raw, directory: cwd }, env);
+  // D-1477-INPROC-STDERR-1 (#1477): a hook failure line goes to the OpenCode log once per error label per session, never to
+  // process.stderr (the OpenCode TUI). OpenCode 2 has no log channel on ctx; hook-errors.log holds every failure (D5).
+  const logged = new Set<string>();
+  const dbs = hookDbs(); // #1516 D-1516-INPROC-HOOKDB-1: this plugin load's hook handles, one per store
+  app.onDispose?.(() => Promise.all([closeHookDbs(dbs), journal.close()]));
+  const call = async (raw: Record<string, unknown>): Promise<HookOutput> => {
+    const out = await withHookDbs(dbs, () => handleHook(AGENT, { ...raw, directory: cwd }, env));
+    const api = app.client?.app;
+    if (out.label === undefined || out.stderr === undefined || api?.log === undefined) return out;
+    const key = String(raw.sessionID ?? "") + "\0" + out.label;
+    if (logged.has(key)) return out;
+    logged.add(key);
+    try {
+      void Promise.resolve(api.log({ body: { service: PLUGIN_ID, level: "warn", message: out.stderr.split("\n", 1)[0] ?? "" } })).catch(() => undefined);
+    } catch { /* hook-errors.log holds it */ }
+    return out;
+  };
   const turnOf = (sessionId: string): number => turns.get(sessionId) ?? 0;
 
   // §4.4 step 2, §4.6: the first hook seen for a session computes the one system payload (the
-  // SessionStart lines handleHook returns, then INSTRUCTIONS). It is never recomputed (Q12).
+  // SessionStart lines handleHook returns, then INSTRUCTIONS). It is never recomputed (Q12), except once after a
+  // compaction of that session (#1582 D-1582-OC-COMPACT-PAYLOAD-1, experimental.session.compacting).
   function payloadFor(sessionId: string): Promise<string> {
     let p = payloads.get(sessionId);
     if (p === undefined) {
@@ -160,6 +190,7 @@ export async function setupLegacy(app: OpenCodeApp) {
           signal: toolCtx.abort ?? new AbortController().signal,
           protocolVersion: "",
         };
+        if (app.hostMajor !== undefined) ctx.hostMajor = app.hostMajor;
         // D-1331-OC-PERM-1 (#1331): OpenCode's own permission rules run before the handler; a deny or a reject
         // rejects here and reaches OpenCode unchanged (the built-in tools do the same).
         const permission = app.permission ?? (typeof toolCtx.ask === "function" ? "wired" : undefined);
@@ -198,19 +229,22 @@ export async function setupLegacy(app: OpenCodeApp) {
       await payloadFor(sessionId);
       const out = await call({
         type: "execute.before", sessionID: sessionId, tool: input.tool, callID: input.callID, args: output.args,
-        turn: turnOf(sessionId),
+        agentID: input.agentID, agentTools: input.agentTools, turn: turnOf(sessionId),
       });
       if (out.exitCode === 2) throw new Error(out.stdout);
     },
 
-    // §4.5. OpenCode's encode has no replace field (impl/10 §11), so output.output is never changed here.
+    // §4.5 step 3, case C: a replace comes back as stdout and is written into output.output in-process. OpenCode 1.19
+    // returns this same object to the model after the trigger; the 2.x bridge copies it into result.content (#1347).
     "tool.execute.after": async (input: ToolInput, output: { output?: unknown; isError?: boolean }) => {
       const sessionId = input.sessionID ?? "";
       await payloadFor(sessionId);
-      await call({
+      const out = await call({
         type: "execute.after", sessionID: sessionId, tool: input.tool, callID: input.callID, args: input.args,
-        output: output.output, isError: output.isError, turn: turnOf(sessionId),
+        output: output.output, isError: output.isError, agentID: input.agentID, agentTools: input.agentTools,
+        turn: turnOf(sessionId),
       });
+      if (out.stdout !== "") output.output = out.stdout;
     },
 
     // §4.6: one system entry per session, the same bytes on every request (#1085, Q12). A second
@@ -221,9 +255,13 @@ export async function setupLegacy(app: OpenCodeApp) {
     },
 
     // PreCompact: handleHook sets the pending-compact marker the next session payload reads (§4.6 step 2).
+    // #1582 D-1582-OC-COMPACT-PAYLOAD-1: the kept payload goes, so the next one is computed and reads the marker (the
+    // state block). A compaction rewrites the conversation, so the cached prefix ends there anyway; the new payload
+    // then stays the same bytes until the next compaction.
     "experimental.session.compacting": async (input: { sessionID?: string }) => {
       const sessionId = input.sessionID ?? "";
       await call({ type: "compaction", sessionID: sessionId, turn: turnOf(sessionId) });
+      payloads.delete(sessionId);
     },
 
     // step-finish is the Usage event (D-M5-arch-2): one cost row per (session, turn), deduped by the store.
@@ -240,17 +278,22 @@ export async function setupLegacy(app: OpenCodeApp) {
 // Shapes read from @opencode/plugin 2.2.5 (dist/promise: plugin.d.ts, session.d.ts, tool.d.ts) and probed live on the 2.2.5
 // loader. 1.19 hook -> 2.x hook: tool.execute.before -> ctx.tool.hook("execute.before") (throw = deny, the message reaches
 // the model), tool.execute.after -> "execute.after" (status completed | error), chat.message -> ctx.session.hook("prompt"),
-// experimental.chat.system.transform -> ctx.session.hook("context") (push a text part to `system`),
+// experimental.chat.system.transform -> ctx.session.hook("context") and ctx.session.hook("generate") (push a text part
+// to `system`; "generate" is the 2.x session.generate kind with no 1.19 match, D-R54-OC2-GENERATE-1),
 // experimental.session.compacting -> ctx.session.hook("compaction"), event step-finish -> ctx.event.subscribe
 // ("session.step.ended"), plugin tools -> ctx.tool.transform(editor.add). setup returns a dispose function.
 
 interface Oc2Content { type?: string; text?: string }
-interface Oc2BeforeInput { tool?: string; sessionID?: string; id?: string; input?: unknown }
+interface Oc2BeforeInput { tool?: string; sessionID?: string; agent?: string; id?: string; input?: unknown }
 interface Oc2AfterInput extends Oc2BeforeInput {
   status?: string;
-  result?: { content?: string | Oc2Content[]; output?: unknown };
+  result?: { content?: string | Oc2Content[]; output?: unknown; metadata?: unknown };
   error?: { message?: string };
 }
+/** @opencode/schema 2.2.6 Agent.Info, the fields this plugin reads. */
+interface Oc2AgentInfo { mode?: string; permissions?: { action?: string; resource?: string; effect?: string }[] }
+/** @opencode/plugin 2.2.6 promise/agent.d.ts `AgentApi.get`; the result is AgentGetOutput {location, data}. */
+interface Oc2AgentApi { get?(input: { agentID: string; location?: { directory?: string } }): Promise<unknown> }
 interface Oc2Part { type?: string; text?: string }
 interface Oc2Tool {
   name: string;
@@ -277,6 +320,7 @@ export interface OpenCode2Context {
   };
   session: { hook(name: string, cb: (input: never) => Promise<void> | void): Promise<unknown> };
   permission?: { assert?: Oc2Assert };
+  agent?: Oc2AgentApi;
   event: { subscribe(options?: { types?: string[]; signal?: AbortSignal }): AsyncIterable<{ data?: { sessionID?: string } }> };
 }
 
@@ -285,12 +329,68 @@ function oc2Text(content: string | Oc2Content[] | undefined): string {
   return (content ?? []).filter((c) => c.type === "text").map((c) => c.text ?? "").join("\n");
 }
 
+/** OpenCode's permission wildcard (core match3): `*` is any run, `?` is one character, whole string. */
+function wildcard(pattern: string, text: string): boolean {
+  let row = new Uint8Array(text.length + 1);
+  row[0] = 1;
+  for (const c of pattern) {
+    const next = new Uint8Array(text.length + 1);
+    for (let j = 0; j <= text.length; j++) {
+      if (c === "*") next[j] = row[j] === 1 || (j > 0 && next[j - 1] === 1) ? 1 : 0;
+      else if (j > 0 && row[j - 1] === 1 && (c === "?" || c === text[j - 1])) next[j] = 1;
+    }
+    row = next;
+  }
+  return row[text.length] === 1;
+}
+
+/** Core whollyDisabled: the last rule whose action matches the tool decides; resource "*" with effect deny turns it off. */
+function toolOff(name: string, rules: NonNullable<Oc2AgentInfo["permissions"]>): boolean {
+  for (let k = rules.length - 1; k >= 0; k--) {
+    const r = rules[k];
+    if (typeof r.action === "string" && wildcard(r.action, name)) return r.resource === "*" && r.effect === "deny";
+  }
+  return false;
+}
+
+interface SubagentFields { agentID?: string; agentTools?: string[] }
+
+/**
+ * D-R54-OC-AGENT-1 (#1348, ADR-0016 l.23): the 2.x event names its agent. ctx.agent.get gives Agent.Info once per agent
+ * (cached); a "subagent" mode agent gets agentID and the tools its permissions leave on. Any other agent, or a host
+ * without ctx.agent, gets no fields: the call stays a main-agent call.
+ */
+function agentResolver(ctx: OpenCode2Context, ownTools: string[]): (agent: string | undefined) => Promise<SubagentFields> {
+  const cache = new Map<string, Promise<SubagentFields>>();
+  const known = [...SHELL_TOOL_NAMES, READ_TOOL_NAME, "webfetch", ...ownTools];
+  const resolveOne = async (agent: string): Promise<SubagentFields> => {
+    const raw = await ctx.agent?.get?.({ agentID: agent, location: { directory: ctx.location.directory } });
+    const box = raw !== null && typeof raw === "object" ? raw as { data?: unknown; mode?: unknown } : {};
+    const info = (box.mode !== undefined ? box : box.data) as Oc2AgentInfo | undefined;
+    if (info?.mode !== "subagent") return {};
+    const rules = info.permissions ?? [];
+    return { agentID: agent, agentTools: known.filter((t) => !toolOff(t, rules)) };
+  };
+  return (agent) => {
+    if (agent === undefined || agent === "" || ctx.agent?.get === undefined) return Promise.resolve({});
+    let p = cache.get(agent);
+    if (p === undefined) {
+      p = resolveOne(agent).catch(() => ({})); // a hook never errors (ADR-0001): no Agent.Info = a main-agent call
+      cache.set(agent, p);
+    }
+    return p;
+  };
+}
+
 /** impl/12 §4.1, OpenCode 2 `{id, setup}`: the same handlers as `setupLegacy`, wired to the 2.x ctx. */
 export async function setup(ctx: OpenCode2Context): Promise<() => void> {
   const tools = new Map<string, Oc2Tool>();
   const assert = ctx.permission?.assert;
+  let closeStores: (() => Promise<unknown>) | undefined;
   const hooks = await setupLegacy({
     directory: ctx.location.directory,
+    hostMajor: 2,
+    onDispose: (close) => { closeStores = close; },
     // D-1331-OC-PERM-1: ctx.permission.assert is the 2.x plugin check (anomalyco/opencode#50652); "missing" feeds D10.
     permission: typeof assert === "function" ? "wired" : "missing",
     assert: async (req, t) => {
@@ -315,23 +415,45 @@ export async function setup(ctx: OpenCode2Context): Promise<() => void> {
 
   await ctx.tool.transform((editor) => { for (const t of tools.values()) editor.add(t); });
 
+  // D-1447-OC2-LOC-1 (#1447): `opencode serve` loads one instance per location on one global event bus. A session
+  // belongs to the instance whose location hooks saw it; only that instance writes the session's step rows.
+  const own = new Set<string>();
+  const mine = (sessionID: string | undefined) => { if (sessionID) own.add(sessionID); };
+
+  const subagentOf = agentResolver(ctx, [...tools.keys()]);
   await ctx.tool.hook("execute.before", async (i: Oc2BeforeInput) => {
-    await hooks["tool.execute.before"]({ tool: i.tool, sessionID: i.sessionID, callID: i.id }, { args: i.input });
+    mine(i.sessionID);
+    const sub = await subagentOf(i.agent);
+    await hooks["tool.execute.before"]({ tool: i.tool, sessionID: i.sessionID, callID: i.id, ...sub }, { args: i.input });
   });
   await ctx.tool.hook("execute.after", async (i: Oc2AfterInput) => {
+    mine(i.sessionID);
     const failed = i.status === "error";
-    const output = failed ? i.error?.message ?? "" : oc2Text(i.result?.content);
-    await hooks["tool.execute.after"]({ tool: i.tool, sessionID: i.sessionID, callID: i.id, args: i.input }, { output, isError: failed });
+    const text = failed ? i.error?.message ?? "" : oc2Text(i.result?.content);
+    const out: { output?: unknown; isError?: boolean } = { output: text, isError: failed };
+    const sub = await subagentOf(i.agent);
+    await hooks["tool.execute.after"]({ tool: i.tool, sessionID: i.sessionID, callID: i.id, args: i.input, ...sub }, out);
+    // §4.5 step 3, case C (#1347): the host reads afterEvent.result back after the hook; output and metadata stay.
+    if (!failed && typeof out.output === "string" && out.output !== text) {
+      i.result = { ...i.result, content: [{ type: "text", text: out.output }] };
+    }
   });
   await ctx.session.hook("prompt", async (p: { sessionID?: string; prompt?: { text?: string } }) => {
+    mine(p.sessionID);
     await hooks["chat.message"]({ sessionID: p.sessionID }, { parts: [{ type: "text", text: p.prompt?.text ?? "" }] });
   });
-  await ctx.session.hook("context", async (c: { sessionID?: string; system: Oc2Part[] }) => {
+  // D-R54-OC2-GENERATE-1 (#1369): core 2.2.6 sends the primary request through "context" and session.generate
+  // (cache warming) through "generate"; both get the same memoised payload, so the warmed prefix is the one read.
+  const injectSystem = async (c: { sessionID?: string; system: Oc2Part[] }) => {
+    mine(c.sessionID);
     const system: string[] = [];
     await hooks["experimental.chat.system.transform"]({ sessionID: c.sessionID }, { system });
     for (const text of system) if (!c.system.some((p) => p.text === text)) c.system.push({ type: "text", text });
-  });
+  };
+  await ctx.session.hook("context", injectSystem);
+  await ctx.session.hook("generate", injectSystem);
   await ctx.session.hook("compaction", async (c: { sessionID?: string }) => {
+    mine(c.sessionID);
     await hooks["experimental.session.compacting"]({ sessionID: c.sessionID });
   });
 
@@ -339,18 +461,24 @@ export async function setup(ctx: OpenCode2Context): Promise<() => void> {
   const stop = new AbortController();
   void (async () => {
     for await (const e of ctx.event.subscribe({ types: ["session.step.ended"], signal: stop.signal })) {
+      if (!own.has(e.data?.sessionID ?? "")) continue; // a session of another location (#1447)
       await hooks.event({ event: { type: "message.part.updated", properties: { part: { type: "step-finish", sessionID: e.data?.sessionID } } } });
     }
   })().catch(() => { /* a hook never errors (ADR-0001); an ended stream is the dispose path */ });
-  return () => stop.abort();
+  return () => {
+    stop.abort();
+    void closeStores?.().catch(() => undefined); // #1516 D-1516-INPROC-HOOKDB-1
+  };
 }
 
 /** ADR-0020, D-HA-6: the OpenCode 1.19.4 loader takes `export default { id, server }`; `server(input)` returns the
  *  hook object, and plugin tools ride in its `tool` map with `args` as a record of zod fields (the object shape). */
-export async function server(input: { directory?: string }, _options?: unknown) {
+export async function server(input: { directory?: string; client?: OpenCodeClient }, _options?: unknown) {
   const tool: Record<string, Omit<OpenCodeToolDef, "args"> & { args: unknown }> = {};
   const hooks = await setupLegacy({
     directory: input.directory,
+    client: input.client,
+    hostMajor: 1,
     tool(name, def) {
       const shape = (def.args as { shape?: unknown }).shape;
       tool[name] = { ...def, args: shape ?? {} };

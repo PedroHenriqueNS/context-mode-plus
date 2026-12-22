@@ -32,7 +32,7 @@ The fork adds behavior only through new modules (`hooks/core/user-rules.mjs`, `s
 | ContentStore | `~/.claude/context-mode/content/<project-hash>.db` | Persistent per project across sessions (upstream's CONTRIBUTING still calls it ephemeral — it is not; see [PITFALLS](PITFALLS.md)) |
 | Guidance counters | `$TMPDIR/context-mode-guidance-<session>/` | Per session; drive nudge cadence |
 
-Both databases are multi-writer-safe by design ([ADR 0001](adr/0001-sessiondb-multi-writer.md)): never add file locks or exclusive locking pragmas.
+Both databases are multi-writer-safe by design (ADR 0001 of the 1.x tree, not in the 2.x tree): never add file locks or exclusive locking pragmas.
 
 ## Hook lifecycle around one tool call
 

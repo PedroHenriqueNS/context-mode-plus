@@ -5,7 +5,10 @@ import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, existsSync, readFileSync, realpathSync, writeFileSync, chmodSync, readdirSync, mkdirSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, delimiter } from "node:path";
-import { test, describe } from "node:test";
+import { test, describe, mock } from "node:test";
+import dc from "node:diagnostics_channel";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { CONC } from "./_lib/concurrency.mjs";
 import { fileURLToPath } from "node:url";
 import * as C from "../src/core/contracts/constants.ts";
@@ -188,6 +191,30 @@ describe("PRD-v2 section 9: ctx_execute", { concurrency: CONC }, () => {
     }
   });
 
+  // #1575: with an intent, output over OUTPUT_CAP came back as its last lines without the line the intent named. Two
+  // causes: (1) "find the NEEDLE line": no chunk holds every word ("find"), every score was 0, so the newest chunks
+  // won; (2) the chunk with the line is a full MAX_CHUNK_BYTES chunk, larger than the preview left after the head and
+  // the `more:` line (D-EXEC-PREVIEW-1), so even an intent "NEEDLE" skipped it. D-1575-INTENT-ANY-1: the chunks rank
+  // by any intent word when none holds them all, and the best match comes back whole. Without an intent, nothing changes.
+  test("[#1575] D-1575-INTENT-ANY-1: an intent over OUTPUT_CAP brings back the matching line, by any of its words and whole", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-1575-"));
+    try {
+      const code = 'for (let i = 0; i < 500; i++) console.log("noise line " + i + ": nothing interesting here"); console.log("NEEDLE: the answer is 42"); for (let i = 0; i < 500; i++) console.log("more noise " + i)';
+      for (const intent of ["find the NEEDLE line", "NEEDLE"]) {
+        const out = await ctxExecute.handler({ language: "javascript", code, intent }, ctxFor(root));
+        assert.equal(out.isError, false, out.text);
+        assert.ok(out.text.startsWith("exit 0 · 27805 B\n"), out.text.slice(0, 40));
+        assert.ok(out.text.includes("NEEDLE: the answer is 42"), intent + ": the matching line is in the reply");
+        assert.ok(Buffer.byteLength(out.text, "utf8") <= C.EXEC_PREVIEW_BYTES + 512, intent + ": reply " + Buffer.byteLength(out.text, "utf8") + " B");
+        assert.ok(out.text.includes("ctx_search({queries:[" + JSON.stringify(intent) + "]"), "the reply names how to reach the rest");
+      }
+      const plain = await ctxExecute.handler({ language: "javascript", code }, ctxFor(root));
+      assert.ok(Buffer.byteLength(plain.text, "utf8") <= C.EXEC_PREVIEW_BYTES, "no intent: the preview stays within EXEC_PREVIEW_BYTES");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("ctx_execute rejects an unknown field (UNKNOWN_FIELD)", async () => {
     const root = mkdtempSync(join(tmpdir(), "cm-ex2-"));
     try {
@@ -198,12 +225,14 @@ describe("PRD-v2 section 9: ctx_execute", { concurrency: CONC }, () => {
     }
   });
 
-  test("ctx_execute returns NO_RUNTIME for an unknown language not on PATH", async () => {
+  // #1472: an unknown language value is not a missing runtime; its line names the value and the supported ids.
+  test("ctx_execute answers an unknown language not on PATH with a line that names the value, not NO_RUNTIME", async () => {
     const root = mkdtempSync(join(tmpdir(), "cm-ex3-"));
     try {
       const out = await ctxExecute.handler({ language: "not-a-real-lang-xyz", code: "x" }, ctxFor(root));
       assert.equal(out.isError, true);
-      assert.ok(/No .* runtime on PATH/.test(out.text));
+      assert.notEqual(out.text, formatError("NO_RUNTIME", { lang: "not-a-real-lang-xyz" }), out.text);
+      assert.ok(out.text.includes('"not-a-real-lang-xyz"'), out.text);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -557,6 +586,44 @@ describe("PRD-v2 section 9: ctx_batch", { concurrency: CONC }, () => {
     }
   });
 
+  // #1604 D-1604-BATCH-EXITS-1: every non-zero exit is named, not only the last one's, and when the batch stops early the
+  // commands that never started are named by position (the caller holds its list), so "No hits." is not read as "ran".
+  test("[#1604] D-1604-BATCH-EXITS-1 ctx_batch names a non-zero exit before the last command, and the commands a stop left unrun", { skip: process.platform === "win32" && "sh exit codes and kill" }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-1604-"));
+    try {
+      const a = await ctxBatch.handler({ commands: ["echo outA; exit 3", "echo outB"], queries: ["outA", "outB"] }, ctxFor(root));
+      assert.equal(a.isError, false, a.text);
+      assert.ok(a.text.startsWith("exit 3 (command 1)\n"), a.text);
+      const b = await ctxBatch.handler({ commands: ["echo outC; exit 4", "echo outD; exit 5"], queries: ["outC"] }, ctxFor(root));
+      assert.ok(b.text.startsWith("exit 4 (command 1)\nexit 5\n"), b.text);
+      const { runBatch } = await import("../src/core/tools/batch.ts");
+      const c = await runBatch({ commands: ["echo first-1604", "sleep 3600", "echo third-1604", "echo fourth-1604"], queries: ["first-1604"] }, ctxFor(root), 800, C.RETENTION_SIZE_CAP_BYTES);
+      assert.ok(c.text.includes("Not run: commands 3 to 4."), c.text);
+      const ok = await ctxBatch.handler({ commands: ["echo fine-1604"], queries: ["fine-1604"] }, ctxFor(root));
+      assert.ok(!ok.text.includes("exit ") && !ok.text.includes("Not run"), ok.text);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // #1605 D-1605-BATCH-SIGNAL-1: a shell that started and was ended by a signal is named as that, not as a spawn failure.
+  test("[#1605] D-1605-BATCH-SIGNAL-1 ctx_batch and ctx_execute name a signal death, not \"Failed to start the process\"", { skip: process.platform === "win32" && "POSIX signals" }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-1605-"));
+    try {
+      const b = await ctxBatch.handler({ commands: ["kill -9 $$", "echo never-ran-marker"], queries: ["never-ran-marker"] }, ctxFor(root));
+      assert.ok(!b.text.includes("Failed to start the process"), b.text);
+      assert.ok(b.text.includes("Killed by signal SIGKILL: the process started and the signal ended it."), b.text);
+      assert.ok(b.text.includes("Not run: command 2."), b.text);
+      const { ctxExecute } = await import("../src/core/tools/execute.ts");
+      const e = await ctxExecute.handler({ language: "shell", code: "kill -TERM $$" }, ctxFor(root));
+      assert.equal(e.isError, true, e.text);
+      assert.ok(!e.text.includes("Failed to start the process"), e.text);
+      assert.ok(e.text.includes("Killed by signal SIGTERM"), e.text);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("ctx_batch: reply stays inside OUTPUT_CAP and every output byte is indexed", async () => {
     const root = mkdtempSync(join(tmpdir(), "cm-ba7-"));
     try {
@@ -700,6 +767,36 @@ describe("PRD-v2 section 9: runProcess", () => {
     assert.equal(out.killed, null);
   });
 
+  // #1577: with no input the child's stdin was a pipe ended at once, a socket on Unix (libuv socketpair). rg with no
+  // path reads a readable stdin (a file, FIFO or socket) instead of ./, so `rg -l needle_xyz` in ctx_execute and
+  // ctx_batch searched an empty stdin: exit 1, 0 B, no error. D-1577-STDIN-NULL-1: no input -> the null device, as
+  // `< /dev/null` in a terminal; a read still ends at once. Given input is still written and read.
+  test("[#1577] D-1577-STDIN-NULL-1: with no input the child's stdin is the null device; given input still arrives", async () => {
+    const probe = 'const fs = require("node:fs"); const s = fs.fstatSync(0); console.log(JSON.stringify({ char: s.isCharacterDevice(), socket: s.isSocket(), fifo: s.isFIFO(), file: s.isFile(), read: fs.readFileSync(0, "utf8") }))';
+    const run = (stdin) => runProcess([process.execPath, "-e", probe], { cwd: process.cwd(), env: buildChildEnv(process.env), signal: new AbortController().signal, timeoutMs: 10000, ...(stdin === undefined ? {} : { stdin }) });
+    const none = await run();
+    assert.equal(none.exitCode, 0, none.stderr.toString());
+    const got = JSON.parse(none.stdout.toString());
+    assert.equal(got.read, "", "a read of stdin ends at once with nothing");
+    if (process.platform !== "win32") assert.deepEqual(got, { char: true, socket: false, fifo: false, file: false, read: "" }, "stdin is the null device, not a socket");
+    const given = await run("abc");
+    assert.equal(JSON.parse(given.stdout.toString()).read, "abc");
+    const rg = spawnSync("rg", ["--version"], { encoding: "utf8" });
+    if (rg.status !== 0) return; // the E2E half needs ripgrep on PATH
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-1577-")));
+    try {
+      mkdirSync(join(root, "sub"));
+      writeFileSync(join(root, "sub", "a.py"), "needle_xyz = 1\n");
+      const ctx = { project: { projectKey: "1".repeat(16), projectDir: join(root, ".p"), dbPath: join(root, ".p", "context.db"), worktree: root, containmentRoot: root, agent: "pi", source: "env:CLAUDE_PROJECT_DIR" }, sessionId: "s1", turn: 1, signal: new AbortController().signal };
+      const ex = await ctxExecute.handler({ language: "shell", code: "rg -l needle_xyz" }, ctx);
+      assert.equal(ex.text.trim().split("\\").join("/"), "sub/a.py", "ctx_execute: rg with no path searches the working directory");
+      const b = await ctxBatch.handler({ commands: ["rg -l needle_xyz"], queries: ["needle"] }, ctx);
+      assert.ok(b.text.includes("sub/a.py"), "ctx_batch: " + b.text);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("runProcess shell:false never routes through a parent shell string", async () => {
     const bin = sh();
     const out = await runProcess([bin, "-c", "echo $0"], { cwd: process.cwd(), env: buildChildEnv(process.env), signal: new AbortController().signal, timeoutMs: 5000 });
@@ -777,6 +874,31 @@ describe("PRD-v2 section 9: runProcess settles on exit (D-1337-EXIT-SETTLE-1, #1
     const lines = r.stdout.toString("utf8").trim().split("\n");
     assert.equal(lines.length, 400000);
     assert.equal(lines[399999], "400000");
+  });
+
+  // D-R59-D5-DRAIN-1 (CI flake of "[M5] doctor-hook/D5-codex-without-hooks-file-runs-round-trip", ubuntu legs): a loop stall
+  // longer than PIPE_EOF_GRACE_MS right after "exit" made the grace timer fire before the poll phase read the pipes, so the
+  // bytes already in the pipe were dropped (stdout "", held: true) and D5 saw an empty, "native" reply. The stall is injected
+  // here: an "exit" listener (added after runProcess's own) busy-waits until the output is in the pipe and the grace is over.
+  test("a loop stall after exit does not drop output the pipes already hold", async () => {
+    if (process.platform === "win32") return;
+    const dir = mkdtempSync(join(tmpdir(), "cm-r59-stall-"));
+    const marker = join(dir, "written");
+    const ch = dc.channel("child_process");
+    const stall = ({ process: c }) => queueMicrotask(() => c.once("exit", () => {
+      const t0 = Date.now();
+      while (!existsSync(marker) || Date.now() - t0 < 2 * C.PIPE_EOF_GRACE_MS) { /* the loop is busy: no poll phase */ }
+    }));
+    ch.subscribe(stall);
+    let r;
+    try {
+      r = await run(`(sleep 0.05; printf garbage; : > '${marker}') & exit 0`);
+    } finally {
+      ch.unsubscribe(stall);
+      rmSync(dir, { recursive: true, force: true });
+    }
+    assert.equal(r.stdout.toString("utf8"), "garbage");
+    assert.equal(r.exitCode, 0);
   });
 
   test("the survivor is stopped with its process group", async () => {
@@ -903,6 +1025,16 @@ describe("PRD-v2 section 9: child env", () => {
     for (const v of Object.values(out)) assert.equal(typeof v, "string");
   });
 
+  test("[#1417] buildChildEnv sets PYTHONUTF8=1 by default and keeps a parent PYTHONUTF8 of any case", () => {
+    assert.equal(buildChildEnv({ PATH: "/bin" }).PYTHONUTF8, "1");
+    assert.equal(buildChildEnv({ PATH: "/bin", PYTHONUTF8: "0" }).PYTHONUTF8, "0");
+    const mixed = buildChildEnv({ PATH: "/bin", PythonUtf8: "0" });
+    assert.equal(mixed.PythonUtf8, "0");
+    assert.equal("PYTHONUTF8" in mixed, false);
+    assert.equal("PYTHONIOENCODING" in buildChildEnv({ PATH: "/bin" }), false);
+    assert.equal(buildChildEnv({ PATH: "/bin" }, { PYTHONUTF8: "0" }).PYTHONUTF8, "0");
+  });
+
   test("buildChildEnv is pure: never throws, never mutates the parent object", () => {
     const parent = { PATH: "/bin", NODE_OPTIONS: "x" };
     const copy = { ...parent };
@@ -927,7 +1059,7 @@ describe("PRD-v2 section 9: child env", () => {
     const winPath = "C:\\Program Files\\GitHub CLI;C:\\Program Files\\Git\\usr\\bin;C:\\Windows\\system32";
     const out = buildChildEnv({ Path: winPath, NODE_OPTIONS: "x" });
     assert.equal(out.Path, winPath);
-    assert.deepEqual(Object.keys(out), ["Path"]);
+    assert.deepEqual(Object.keys(out), ["Path", "PYTHONUTF8"]); // #1417: one Path key; PYTHONUTF8 is the sandbox UTF-8 default
   });
 
   test("[M2] GP4/windows-inherited-path (unit): a shell child resolves a binary the way the parent PATH does", async () => {
@@ -986,6 +1118,66 @@ describe("PRD-v2 section 9: child env", () => {
     assert.equal(r.exitCode, 0);
     assert.equal(r.stdout.toString("utf8"), "ok\n");
   });
+
+  // #1417 (ADR-0025 #1325 side note: "Sandbox runs set PYTHONUTF8=1"; v1.0.169 executor.js set it on every child).
+  // On Windows CPython writes a pipe in the ANSI code page (cp1252, cp1254); the sandbox reads UTF-8.
+  // A legacy 8-bit locale gives the same bytes on POSIX, so this test runs on every OS.
+  // Serial: the test sets process.env.LC_ALL / LANG for its duration.
+  const UTF8_PROBE = "café naïve € ğüşİı → 🤖";
+  const LEGACY_LOCALE = { LC_ALL: process.platform === "darwin" ? "tr_TR.ISO8859-9" : "tr_TR.ISO-8859-9", LANG: "tr_TR.ISO-8859-9" };
+  async function withLegacyLocale(fn) {
+    const saved = {};
+    for (const k of ["LC_ALL", "LANG", "PYTHONUTF8", "PYTHONIOENCODING"]) { saved[k] = process.env[k]; delete process.env[k]; }
+    Object.assign(process.env, LEGACY_LOCALE);
+    try { return await fn(); } finally {
+      for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    }
+  }
+  function ctxRoot(root) {
+    return {
+      project: { projectKey: "1".repeat(16), projectDir: join(root, "projects", "1".repeat(16)), dbPath: join(root, "projects", "1".repeat(16), "context.db"), worktree: root, containmentRoot: root, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR" },
+      sessionId: "s1", turn: 1, signal: new AbortController().signal,
+    };
+  }
+
+  test("[#1417] ctx_execute python prints non-ASCII text as exact UTF-8 under a non-UTF-8 code page", { skip: findRuntime("python") === null && "no python" }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-1417-ex-"));
+    try {
+      const out = await withLegacyLocale(() => ctxExecute.handler({ language: "python", code: "print(" + JSON.stringify(UTF8_PROBE) + ")" }, ctxRoot(root)));
+      assert.equal(out.isError, false, out.text);
+      assert.equal(out.text.replaceAll("\r\n", "\n"), UTF8_PROBE + "\n"); // Windows python prints CRLF
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("[#1417] ctx_batch: python called from a shell command prints exact UTF-8 under a non-UTF-8 code page", { skip: findRuntime("python") === null && "no python" }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-1417-b-"));
+    try {
+      const py = findRuntime("python").replaceAll("\\", "/");
+      const cmd = "'" + py + "' -c 'print(\"" + UTF8_PROBE + "\")'";
+      const out = await withLegacyLocale(() => ctxBatch.handler({ commands: [cmd], queries: ["café"] }, ctxRoot(root)));
+      assert.equal(out.isError, false, out.text);
+      assert.ok(out.text.includes(UTF8_PROBE), out.text);
+      assert.ok(!out.text.includes("\ufffd"), out.text);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("[#1417] a user's own PYTHONIOENCODING still reaches the python child (guard: the UTF-8 default never overrides it)", { skip: findRuntime("python") === null && "no python" }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-1417-io-"));
+    const saved = process.env.PYTHONIOENCODING;
+    process.env.PYTHONIOENCODING = "ascii:backslashreplace";
+    try {
+      const out = await ctxExecute.handler({ language: "python", code: "import sys; print(sys.stdout.encoding, 'é')" }, ctxRoot(root));
+      assert.equal(out.isError, false, out.text);
+      assert.equal(out.text.replaceAll("\r\n", "\n"), "ascii \\xe9\n"); // Windows python prints CRLF
+    } finally {
+      if (saved === undefined) delete process.env.PYTHONIOENCODING; else process.env.PYTHONIOENCODING = saved;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("PRD-v2 section 9: runtime lookup", () => {
@@ -1025,6 +1217,197 @@ describe("PRD-v2 section 9: runtime lookup", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  // #1373: on Windows the first python.exe on PATH can be the Microsoft Store App Execution Alias; node's stat throws EACCES on
+  // it, and throwIfNoEntry only silences ENOENT. A candidate that cannot be stat'ed is not runnable: skip it, take the next.
+  describe("[#1373] a PATH candidate that stat cannot read is skipped", () => {
+    function lanes() {
+      const root = mkdtempSync(join(tmpdir(), "cm-1373-"));
+      // The first python candidate name on this platform (runtimes.ts candidates: python.exe on Windows, python3 on POSIX).
+      const name = process.platform === "win32" ? "python.exe" : "python3";
+      const stub = join(root, "WindowsApps"); mkdirSync(stub); writeFileSync(join(stub, name), "x");
+      const good = join(root, "real"); mkdirSync(good); writeFileSync(join(good, name), "#!/bin/sh\necho REAL_PYTHON_1373\n"); chmodSync(join(good, name), 0o755);
+      return { root, stub, good, name, bin: join(good, name), env: { PATH: [stub, good].join(delimiter) } };
+    }
+    function statThrows(code, under, only = "") {
+      const real = fs.statSync;
+      const m = mock.method(fs, "statSync", (p, o) => {
+        if (String(p).startsWith(under) && String(p).includes(only)) throw Object.assign(new Error(code + ": injected"), { code });
+        return real(p, o);
+      });
+      syncBuiltinESMExports();
+      return () => { m.mock.restore(); syncBuiltinESMExports(); };
+    }
+    function ctxIn(root) {
+      return {
+        project: { projectKey: "1".repeat(16), projectDir: join(root, "projects", "1".repeat(16)), dbPath: join(root, "projects", "1".repeat(16), "context.db"), worktree: root, containmentRoot: root, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR" },
+        sessionId: "s1", turn: 1, signal: new AbortController().signal,
+      };
+    }
+
+    for (const code of ["EACCES", "EPERM", "UNKNOWN"]) {
+      test(`stat ${code} on the first candidate: findRuntime skips it and returns the next python`, () => {
+        const l = lanes();
+        const restore = statThrows(code, l.stub);
+        try { assert.equal(findRuntime("python", l.env), l.bin); } finally { restore(); rmSync(l.root, { recursive: true, force: true }); }
+      });
+    }
+
+    test("a real unreadable directory (EACCES from the OS) is skipped", () => {
+      if (process.platform === "win32" || process.getuid?.() === 0) return;
+      const l = lanes();
+      chmodSync(l.stub, 0o000);
+      try { assert.equal(findRuntime("python", l.env), l.bin); } finally { chmodSync(l.stub, 0o755); rmSync(l.root, { recursive: true, force: true }); }
+    });
+
+    test("a symlink loop (ELOOP) is skipped", () => {
+      if (process.platform === "win32") return;
+      const l = lanes();
+      rmSync(join(l.stub, l.name)); symlinkSync(join(l.stub, l.name), join(l.stub, l.name));
+      try { assert.equal(findRuntime("python", l.env), l.bin); } finally { rmSync(l.root, { recursive: true, force: true }); }
+    });
+
+    test("every candidate unreadable: findRuntime is null, never a throw", () => {
+      const l = lanes();
+      const restore = statThrows("EACCES", l.root);
+      try { assert.equal(findRuntime("python", l.env), null); } finally { restore(); rmSync(l.root, { recursive: true, force: true }); }
+    });
+
+    test("ctx_execute python with the Store alias first: the real python later on PATH runs", async () => {
+      // The fake python is a #!/bin/sh script; Windows cannot start it. The findRuntime tests above cover Windows.
+      if (process.platform === "win32") return;
+      const l = lanes();
+      const restore = statThrows("EACCES", l.stub);
+      const before = process.env.PATH;
+      process.env.PATH = l.env.PATH + delimiter + before;
+      try {
+        const out = await ctxExecute.handler({ language: "python", code: "print(1)" }, ctxIn(l.root));
+        assert.equal(out.isError, false, out.text);
+        assert.ok(out.text.includes("REAL_PYTHON_1373"), out.text);
+      } finally { process.env.PATH = before; restore(); rmSync(l.root, { recursive: true, force: true }); }
+    });
+
+    test("ctx_execute with every python candidate unreadable answers NO_RUNTIME (a named line), not the internal error", async () => {
+      const l = lanes();
+      const restore = statThrows("EACCES", l.root);
+      const before = process.env.PATH;
+      process.env.PATH = l.env.PATH;
+      try {
+        const out = await ctxExecute.handler({ language: "python", code: "print(1)" }, ctxIn(l.root));
+        assert.equal(out.isError, true);
+        assert.equal(out.text, formatError("NO_RUNTIME", { lang: "python" }));
+      } finally { process.env.PATH = before; restore(); rmSync(l.root, { recursive: true, force: true }); }
+    });
+
+    test("doctor D11 names a language whose runtime cannot be found, with the reason; PASS when all resolve", async () => {
+      const { checkRuntimes } = await import("../src/core/ops/doctor-env.ts");
+      const l = lanes();
+      const restore = statThrows("EACCES", l.root, "python");
+      try {
+        const pass = { id: "D11", label: "shell", status: "PASS", detail: "sh: /bin/sh" };
+        const row = checkRuntimes({ PATH: l.env.PATH }, pass);
+        assert.equal(row.status, "WARN");
+        assert.ok(row.detail.includes("python"), row.detail);
+        assert.ok(row.detail.includes(l.stub), row.detail); // the reason: this candidate could not be read
+        assert.ok(row.fixCommand && row.fixCommand.length > 0);
+        const fail = { id: "D11", label: "shell", status: "FAIL", detail: "no sh on PATH", fixCommand: "x" };
+        assert.deepEqual(checkRuntimes({ PATH: l.env.PATH }, fail), fail, "a FAIL row stays as it is");
+      } finally { restore(); }
+      try {
+        const row = checkRuntimes({ PATH: [l.good, dirname(process.execPath)].join(delimiter) }, { id: "D11", label: "shell", status: "PASS", detail: "sh: /bin/sh" });
+        assert.equal(row.status, "PASS", row.detail);
+      } finally { rmSync(l.root, { recursive: true, force: true }); }
+    });
+
+    // #1543: a Microsoft Store app execution alias for an installed python (Python install manager) fails stat like the
+    // installer stub does, yet it runs: `python --version` exits 0 and prints the version. The installer stub exits 9009 and
+    // prints the install prompt on stderr. Windows CI repro: both throw EACCES on stat; only the working alias runs code.
+    function aliasLane(kind) {
+      const root = mkdtempSync(join(tmpdir(), "cm-1543-"));
+      const name = process.platform === "win32" ? "python.exe" : "python3";
+      const apps = join(root, "WindowsApps"); mkdirSync(apps);
+      const alias = join(apps, name);
+      const log = join(root, "version-runs.log");
+      if (process.platform === "win32") fs.copyFileSync(process.execPath, alias); // a startable .exe whose --version exits 0
+      else if (kind === "working") writeFileSync(alias, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo run >> "${log}"; echo "Python 3.12.10"; exit 0; fi\necho ALIAS_PYTHON_1543\n`);
+      else writeFileSync(alias, `#!/bin/sh\necho run >> "${log}"\necho "Python was not found; run without arguments to install from the Microsoft Store, or disable this shortcut from Settings > Apps > Advanced app settings > App execution aliases." >&2\nexit 9009\n`);
+      chmodSync(alias, 0o755);
+      return { root, apps, alias, log, env: { PATH: apps } };
+    }
+    const versionRuns = (log) => (existsSync(log) ? readFileSync(log, "utf8").split("\n").filter((s) => s !== "").length : 0);
+
+    test("[#1543] a working app execution alias that stat cannot read is the python findRuntime returns", () => {
+      const l = aliasLane("working");
+      const restore = statThrows("EACCES", l.apps);
+      try { assert.equal(findRuntime("python", l.env), l.alias); } finally { restore(); rmSync(l.root, { recursive: true, force: true }); }
+    });
+
+    test("[#1543] the alias runs its --version check once; later lookups of the same alias start no process", () => {
+      if (process.platform === "win32") return; // the run log comes from the #!/bin/sh alias
+      const l = aliasLane("working");
+      const restore = statThrows("EACCES", l.apps);
+      try {
+        assert.equal(findRuntime("python", l.env), l.alias);
+        assert.equal(findRuntime("python", l.env), l.alias);
+        assert.equal(findRuntime("python", l.env), l.alias);
+        assert.equal(versionRuns(l.log), 1);
+      } finally { restore(); rmSync(l.root, { recursive: true, force: true }); }
+    });
+
+    test("[#1543] a readable python later on PATH wins and the alias is never run", () => {
+      if (process.platform === "win32") return; // the run log comes from the #!/bin/sh alias
+      const l = aliasLane("working");
+      const good = join(l.root, "real"); mkdirSync(good);
+      const bin = join(good, "python3"); writeFileSync(bin, "#!/bin/sh\necho REAL_PYTHON_1543\n"); chmodSync(bin, 0o755);
+      const restore = statThrows("EACCES", l.apps);
+      try {
+        assert.equal(findRuntime("python", { PATH: [l.apps, good].join(delimiter) }), bin);
+        assert.equal(versionRuns(l.log), 0);
+      } finally { restore(); rmSync(l.root, { recursive: true, force: true }); }
+    });
+
+    test("[#1543] ctx_execute python with only a working alias on PATH runs the code through the alias", async () => {
+      if (process.platform === "win32") return; // the fake alias is a #!/bin/sh script; the findRuntime test above covers Windows
+      const l = aliasLane("working");
+      const restore = statThrows("EACCES", l.apps);
+      const before = process.env.PATH;
+      process.env.PATH = l.env.PATH;
+      try {
+        const out = await ctxExecute.handler({ language: "python", code: "print(1)" }, ctxIn(l.root));
+        assert.equal(out.isError, false, out.text);
+        assert.ok(out.text.includes("ALIAS_PYTHON_1543"), out.text);
+      } finally { process.env.PATH = before; restore(); rmSync(l.root, { recursive: true, force: true }); }
+    });
+
+    test("[#1543] the Store installer stub (exit 9009, install prompt) stays NO_RUNTIME, and doctor D11 still names it", async () => {
+      if (process.platform === "win32") return; // the fake stub is a #!/bin/sh script
+      const { checkRuntimes } = await import("../src/core/ops/doctor-env.ts");
+      const l = aliasLane("stub");
+      const restore = statThrows("EACCES", l.apps);
+      const before = process.env.PATH;
+      process.env.PATH = l.env.PATH;
+      try {
+        assert.equal(findRuntime("python", l.env), null);
+        const out = await ctxExecute.handler({ language: "python", code: "print(1)" }, ctxIn(l.root));
+        assert.equal(out.isError, true);
+        assert.equal(out.text, formatError("NO_RUNTIME", { lang: "python" }));
+        const row = checkRuntimes(l.env, { id: "D11", label: "shell", status: "PASS", detail: "sh: /bin/sh" });
+        assert.equal(row.status, "WARN");
+        assert.ok(row.detail.includes(l.apps), row.detail);
+      } finally { process.env.PATH = before; restore(); rmSync(l.root, { recursive: true, force: true }); }
+    });
+
+    test("[#1543] doctor D11 is PASS with no install fix when the only python is a working alias", async () => {
+      const { checkRuntimes } = await import("../src/core/ops/doctor-env.ts");
+      const l = aliasLane("working");
+      const restore = statThrows("EACCES", l.apps, "python");
+      try {
+        const row = checkRuntimes(l.env, { id: "D11", label: "shell", status: "PASS", detail: "sh: /bin/sh" });
+        assert.equal(row.status, "PASS", row.detail);
+        assert.equal(row.fixCommand, undefined);
+      } finally { restore(); rmSync(l.root, { recursive: true, force: true }); }
+    });
   });
 
   test("findRuntime accepts a #!/bin/sh shim with the exec bit set, without parsing the shebang", () => {
@@ -1392,5 +1775,105 @@ describe("PRD-v2 section 9: Windows Git Bash lookup (D-VT-WINBASH-1)", () => {
       assert.equal(await asWindows({ PATH: quoted, PATHEXT }, () => findRuntime("shell")), l.bash, "shell: git.exe in a quoted entry");
       assert.equal(await asWindows({ PATH: `"${join(l.git, "bin")}"`, PATHEXT: ".exe;.cmd" }, () => findRuntime("git")), join(l.git, "bin", "git.exe"), "any runtime in a quoted entry");
     } finally { rmSync(l.top, { recursive: true, force: true }); }
+  });
+
+  // #1371: OpenCode 2 runs the plugin in-process under Bun. Bun's process.env is case-sensitive on Windows, and a process
+  // started from PowerShell or cmd spells the variable `Path`, so env.PATH is undefined there. Windows env names ignore case.
+  test("[#1371] findRuntime on Windows reads the PATH key in any case: a Path-only env finds node, git and Git Bash; D11 PASS", async () => {
+    const l = layout();
+    const nodeDir = join(l.top, "nodejs");
+    mkdirSync(nodeDir);
+    writeFileSync(join(nodeDir, "node.EXE"), ""); // the first PATHEXT name, so case-insensitive and case-sensitive disks agree
+    try {
+      for (const key of ["Path", "path", "pAtH"]) {
+        const env = { [key]: [nodeDir, l.apps, join(l.git, "cmd")].join(sep), PATHEXT };
+        const got = await asWindows({}, () => ({ js: findRuntime("javascript", env), git: findRuntime("git", env), shell: findRuntime("shell", env), d11: checkShell(env) }));
+        assert.equal(got.js, join(nodeDir, "node.EXE"), key);
+        assert.equal(got.git?.toLowerCase(), join(l.git, "cmd", "git.exe").toLowerCase(), key); // PATHEXT case of the name tried first
+        assert.equal(got.shell, l.bash, key);
+        assert.deepEqual(got.d11, { id: "D11", label: "shell", status: "PASS", detail: "Git Bash: " + l.bash }, key);
+      }
+    } finally { rmSync(l.top, { recursive: true, force: true }); }
+  });
+
+  test("[#1371] findRuntime() with no env argument reads process.env's Path on Windows (the ctx_execute call under Bun)", async () => {
+    if (process.platform === "win32") return; // the real Windows process.env already ignores case
+    const l = layout();
+    const saved = process.env.PATH;
+    try {
+      const found = await asWindows({}, () => {
+        delete process.env.PATH;
+        process.env.Path = [l.apps, join(l.git, "cmd")].join(sep);
+        try { return findRuntime("shell"); } finally { delete process.env.Path; process.env.PATH = saved; }
+      });
+      assert.equal(found, l.bash);
+    } finally { process.env.PATH = saved; rmSync(l.top, { recursive: true, force: true }); }
+  });
+
+  test("[#1371] on POSIX env names keep their case: a Path key is not PATH", () => {
+    if (process.platform === "win32") return;
+    const dir = mkdtempSync(join(tmpdir(), "cm-1371-posix-"));
+    const bin = join(dir, "only-here-1371");
+    writeFileSync(bin, "#!/bin/sh\nexit 0\n");
+    chmodSync(bin, 0o755);
+    try {
+      assert.equal(findRuntime("only-here-1371", { Path: dir }), null);
+      assert.equal(findRuntime("only-here-1371", { PATH: dir }), bin);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+// #1472 (Pi on win32, Bun host): ctx_execute took any string as language (A9) and a PATH miss gave
+// "No <lang> runtime on PATH" for a value that is no language at all, the same text as a supported id whose
+// runtime is missing, and a value with a newline split the one-line error. The supported ids are the spec's five
+// (impl/04 §2.1). Serial: the PATH tests set process.env.PATH, which findRuntime reads on each call.
+describe("[#1472] an unknown language value has its own line; a missing supported runtime keeps NO_RUNTIME", () => {
+  const SUPPORTED = ["shell", "powershell", "javascript", "typescript", "python"];
+  function ctxIn(root) {
+    return {
+      project: { projectKey: "1".repeat(16), projectDir: join(root, "projects", "1".repeat(16)), dbPath: join(root, "projects", "1".repeat(16), "context.db"), worktree: root, containmentRoot: root, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR" },
+      sessionId: "s1", turn: 1, signal: new AbortController().signal,
+    };
+  }
+
+  // The reporter's values: a host placeholder, a Windows path, the same path with a real newline, a missing program.
+  for (const language of ["hook*error*", "D:\\nodejs\\node.exe", "D:\nodejs\node.exe", "lua-1472-missing"]) {
+    test(`ctx_execute language ${JSON.stringify(language)}: one line that names the value and the five supported ids`, async () => {
+      const root = mkdtempSync(join(tmpdir(), "cm-1472-"));
+      try {
+        const out = await ctxExecute.handler({ language, code: "echo 1" }, ctxIn(root));
+        assert.equal(out.isError, true);
+        assert.ok(!out.text.includes("\n"), "one line: " + JSON.stringify(out.text));
+        assert.ok(out.text.includes(JSON.stringify(language)), "names the value as sent: " + out.text);
+        for (const id of SUPPORTED) assert.ok(out.text.includes(id), id + " listed: " + out.text);
+        assert.ok(out.text.includes(". Fix: "), out.text);
+        assert.notEqual(out.text, formatError("NO_RUNTIME", { lang: language }), out.text);
+      } finally { rmSync(root, { recursive: true, force: true }); }
+    });
+  }
+
+  test("with PATH an empty dir: python (supported, missing) answers NO_RUNTIME; an unknown value answers its own line", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-1472-path-"));
+    const empty = join(root, "empty-bin"); mkdirSync(empty);
+    const saved = process.env.PATH;
+    process.env.PATH = empty;
+    try {
+      const py = await ctxExecute.handler({ language: "python", code: "print(1)" }, ctxIn(root));
+      assert.equal(py.isError, true);
+      assert.equal(py.text, formatError("NO_RUNTIME", { lang: "python" }));
+      const bad = await ctxExecute.handler({ language: "hook*error*", code: "echo 1" }, ctxIn(root));
+      assert.equal(bad.isError, true);
+      assert.notEqual(bad.text, formatError("NO_RUNTIME", { lang: "hook*error*" }), bad.text);
+      assert.ok(bad.text.includes('"hook*error*"'), bad.text);
+    } finally { process.env.PATH = saved; rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test("A9 stays: a value that is a program on PATH runs (node)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-1472-a9-"));
+    try {
+      const out = await ctxExecute.handler({ language: "node", code: "console.log('A9_RUNS_1472')" }, ctxIn(root));
+      assert.equal(out.isError, false, out.text);
+      assert.ok(out.text.includes("A9_RUNS_1472"), out.text);
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });

@@ -41,9 +41,11 @@ function sourceName(source: string): string {
   return name.endsWith(".git") ? name.slice(0, -4) : name;
 }
 
-function isOwn(source: unknown, pkgDir: string): boolean {
+/** #1476: pi resolves a local source against the dir of the settings file that holds it (dist/core/package-manager.js
+ *  getBaseDirForScope: the agent dir for user settings, <cwd>/.pi for project settings), and `pi install` writes it relative. */
+function isOwn(source: unknown, pkgDir: string, base: string): boolean {
   if (typeof source !== "string") return false;
-  return real(source) === real(pkgDir) || sourceName(source) === SERVER_KEY;
+  return real(path.resolve(base, source)) === real(pkgDir) || sourceName(source) === SERVER_KEY;
 }
 
 interface Entry { source: Source; patterns: string[] | undefined }
@@ -55,7 +57,7 @@ function ownEntries(src: Source, pkgDir: string): Entry[] {
   const out: Entry[] = [];
   for (const e of list) {
     const obj = typeof e === "object" && e !== null && !Array.isArray(e) ? e as Record<string, unknown> : undefined;
-    if (!isOwn(obj ? obj[PI_PACKAGE_SOURCE_KEY] : e, pkgDir)) continue;
+    if (!isOwn(obj ? obj[PI_PACKAGE_SOURCE_KEY] : e, pkgDir, path.dirname(src.file))) continue;
     const ext = obj?.[EXTENSIONS_KEY];
     out.push({ source: src, patterns: Array.isArray(ext) ? ext.filter((x): x is string => typeof x === "string") : undefined });
   }
@@ -103,6 +105,9 @@ function projectTrusted(agentDir: string, userDoc: unknown, cwd: string): boolea
   return hostConfigValueAt(userDoc, ["defaultProjectTrust"]) === ALWAYS;
 }
 
+/** The user settings file `pi install` writes packages[] to. */
+export const piUserSettings = (env: Env, home: string): string => path.join(piAgentDirOf(env as NodeJS.ProcessEnv, home), SETTINGS_FILE);
+
 /** D-R38-PI-D3-1: the settings file whose packages[] lists context-mode in any form `pi install` writes (npm spec with or
  *  without @version, {source}, git, local dir): the trusted project .pi/settings.json (`pi install -l`) first, else the
  *  user settings. Undefined when neither lists it. */
@@ -122,10 +127,10 @@ export function piSettingsGate(env: Env, home: string, pkgDir: string, cwd: stri
   const projectOwn = project && projectTrusted(agentDir, user?.doc, cwd) ? ownEntries(project, pkgDir) : [];
   // A trusted project entry replaces the user entry for the same package.
   const effective = projectOwn.length ? projectOwn : user ? ownEntries(user, pkgDir) : [];
-  for (const e of effective) {
-    if (e.patterns !== undefined && !loads(e.patterns, pkgDir)) {
-      return `${e.source.file}: the packages[] entry for context-mode has extensions ${JSON.stringify(e.patterns)}, which leaves out ${OWN_FILE}, so pi loads no hook; remove the "extensions" filter from that entry`;
-    }
-  }
-  return undefined;
+  // #1495: pi keeps npm:context-mode and the local <pkgDir> entry as two packages, each with its own filter
+  // (dist/core/package-manager.js getPackageIdentity), so one entry that loads pi/index.js is enough.
+  if (effective.some((e) => e.patterns === undefined || loads(e.patterns, pkgDir))) return undefined;
+  const e = effective[0];
+  if (!e) return undefined;
+  return `${e.source.file}: the packages[] entry for context-mode has extensions ${JSON.stringify(e.patterns)}, which leaves out ${OWN_FILE}, so pi loads no hook; remove the "extensions" filter from that entry`;
 }

@@ -3,17 +3,19 @@
 import { test, before, after, describe } from "node:test";
 import { CONC } from "./_lib/concurrency.mjs";
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readdirSync, existsSync, readFileSync, realpathSync, statSync, symlinkSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { appendFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync, readdirSync, existsSync, readFileSync, realpathSync, statSync, symlinkSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
-import path, { join, sep } from "node:path";
+import path, { dirname, join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { handleHook } from "../src/core/hooks/dispatch.ts";
 import { ctxSearch } from "../src/core/tools/search.ts";
 import { ctxStats } from "../src/core/tools/stats.ts";
+import { ctxResume } from "../src/core/tools/resume.ts";
 import { chunkText } from "../src/core/index/chunk.ts";
+import { buildUnits } from "../src/core/index/units.ts";
 import { getAdapter, ADAPTERS, hasRecall, hasReplace } from "../src/adapters/table.ts";
-import { COMPACT_POINTER_LINE, OUTPUT_CAP, REPLACE_TRIGGER_BYTES, REPLACE_RETURN_BYTES, REPLACE_CHUNK_BYTES, SYNC_INDEX_MAX_BYTES, PENDING_COMPACT_META_PREFIX, DECISION_OPTION_KEY, DECISION_SOURCE, RECALL_BUDGET_BYTES, RECALL_CLOSE_TAG, RECALL_OPEN_TAG, STATE_BUDGET, HOOK_TIMEOUT_MS,D5_LAST_HOOK_ERROR, MCP_HINT_EVERY, PARSE_ERROR_DENY_LINE, POLICY_UNREADABLE_LINE, REPLACE_HANDLE_LINE, REQUIRE_SECURITY_ENV, TOOL_ORDER, prefixToolNames } from "../src/core/contracts/constants.ts";
+import { SEARCH_TWIN_LINE, PERSISTED_FILE_LINE, SEARCH_WRAPPER_FILE, COMPACT_POINTER_LINE, OUTPUT_CAP, REPLACE_TRIGGER_BYTES, REPLACE_RETURN_BYTES, REPLACE_CHUNK_BYTES, SYNC_INDEX_MAX_BYTES, PENDING_COMPACT_META_PREFIX, COMPACTED_META_PREFIX, DECISION_OPTION_KEY, DECISION_SOURCE, RECALL_BUDGET_BYTES, RECALL_CLOSE_TAG, RECALL_OPEN_TAG, RECALL_RANK_MARGIN_MS, STATE_BUDGET, HOOK_TIMEOUT_MS, DB_TIMEOUT_MS, SPOOL_CLAIM_STALE_MS, SPOOL_DONE_META_PREFIX, SPOOL_DRAIN_MS, SPOOL_PIECE_BYTES, D5_LAST_HOOK_ERROR, MCP_HINT_EVERY, PARSE_ERROR_DENY_LINE, POLICY_UNREADABLE_LINE, REPLACE_HANDLE_LINE, REPLACE_READ_LINE, REQUIRE_SECURITY_ENV, TOOL_ORDER, prefixToolNames } from "../src/core/contracts/constants.ts";
 import { answerDecisions, askOptionLabels, listOptionLabels, optionEchoDecision } from "../src/core/hooks/decision.ts";
 import { decode } from "../src/adapters/claude-code.ts";
 import { openDb, closeDb, withWrite, metaGet } from "../src/core/store/db.ts";
@@ -29,6 +31,7 @@ import { READ_DENY_MESSAGE } from "../src/core/policy/read-deny.ts";
 import { pathToFileURL } from "node:url";
 import { shouldHint } from "../src/core/hooks/throttle.ts";
 import { renderState } from "../src/core/compaction/render.ts";
+import { recallLine } from "../src/core/compaction/recall.ts";
 
 // serial: sets process.env.HOME in before(); process.env is shared by every test in the file
 describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () => {
@@ -130,6 +133,29 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     assert.deepEqual(out, { stdout: "", exitCode: 0 });
     assert.equal(cap.lines.length, 1);
     assert.ok(cap.lines[0].startsWith("hooks: decode failed: "));
+  });
+
+  // #1477: a subprocess host owns no terminal, so its hook keeps the one stderr line. Pi, OMP and OpenCode run handleHook in
+  // their own process, where stderr is the host's TUI: there the failure writes 0 B to stderr. Both keep the hook-errors.log
+  // line (D-HNE-GUARD-1, doctor D5).
+  test("#1477 decode failure: in-process hosts write 0 B to stderr, claude-code keeps its line, all log it", async () => {
+    const logged = () => { try { return readFileSync(hookLogPath(env), "utf8").split("\n").filter((l) => l !== "").length; } catch { return 0; } };
+    const run = async (agent, raw) => {
+      const before = logged();
+      const cap = captureStderr();
+      let out;
+      try { out = await handleHook(agent, raw, env); } finally { cap.restore(); }
+      return { out, stderr: cap.lines.join(""), logged: logged() - before };
+    };
+    for (const agent of ["pi", "omp", "opencode"]) {
+      const r = await run(agent, { type: "Nope" });
+      assert.deepEqual(r.out.exitCode, 0);
+      assert.equal(r.stderr, "", `${agent}: nothing on the host's terminal`);
+      assert.equal(r.logged, 1, `${agent}: one hook-errors.log line`);
+    }
+    const cc = await run("claude-code", { hook_event_name: "Nope" });
+    assert.ok(cc.stderr.startsWith("hooks: decode failed: "), cc.stderr);
+    assert.equal(cc.logged, 1, "claude-code: one hook-errors.log line");
   });
 
   test("no project: allow, no hint, no DB", async () => {
@@ -239,11 +265,57 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     assert.deepEqual(rows.map((r) => ({ ...r })), [{ kind: "toolerr", ok: 0, key: 'Grep:{"path":"src","pattern":"x"}', path: "src" }]);
   });
 
+  test("PostToolUseFailure (#1408, ADR-0009 §1): a failed Claude Code host tool writes a toolerr row, hook output stays empty", async () => {
+    const p = cc({ hook_event_name: "PostToolUseFailure", tool_name: "Grep", tool_input: { pattern: "y", path: "lib" }, tool_use_id: "toolu_f1", error: "Exit code 2\nboom", is_interrupt: false, duration_ms: 7 });
+    const out = await handleHook("claude-code", p, env);
+    assert.equal(out.stdout, "");
+    const rows = await waitRows("SELECT kind, ok, key, path FROM events WHERE session_id = ?", [p.session_id], 1);
+    assert.deepEqual(rows.map((r) => ({ ...r })), [{ kind: "toolerr", ok: 0, key: 'Grep:{"path":"lib","pattern":"y"}', path: "lib" }]);
+    // The host takes only additionalContext on this event: a large error gets no replace, the hook output stays empty.
+    const big = cc({ hook_event_name: "PostToolUseFailure", tool_name: "Bash", tool_input: { command: "make" }, tool_use_id: "toolu_f2", error: "Exit code 1\n" + "e".repeat(20000) });
+    assert.equal((await handleHook("claude-code", big, env)).stdout, "");
+    const bigRows = await waitRows("SELECT kind, ok, bytes, returned_bytes FROM events WHERE session_id = ?", [big.session_id], 1);
+    assert.deepEqual(bigRows.map((r) => ({ ...r })), [{ kind: "toolerr", ok: 0, bytes: 20012, returned_bytes: 20012 }]);
+  });
+
+  test("PostToolUseFailure (#1449, ADR-0009 §1): a failed third-party MCP call starts the hook and writes a toolerr row", async () => {
+    const tool = "mcp__plugin_agy-fast_fast__run_checks";
+    const dir = join(root, "pkg-1449");
+    mkdirSync(dir, { recursive: true });
+    generateManifests(dir);
+    const [fail] = JSON.parse(readFileSync(join(dir, "hooks", "claude-code.json"), "utf8")).hooks.PostToolUseFailure;
+    assert.ok(new RegExp(fail.matcher).test(tool), "Claude Code starts the PostToolUseFailure hook for " + tool);
+    const p = cc({ hook_event_name: "PostToolUseFailure", tool_name: tool, tool_input: { checks: ["test"] }, tool_use_id: "toolu_f1449", error: "Exit code 3\nchecks failed", is_interrupt: false, duration_ms: 12 });
+    assert.equal((await handleHook("claude-code", p, env)).stdout, "");
+    const rows = await waitRows("SELECT kind, ok, key FROM events WHERE session_id = ?", [p.session_id], 1);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].kind, "toolerr");
+    assert.equal(rows[0].ok, 0);
+    assert.ok(rows[0].key.startsWith("mcp:plugin_agy-fast_fast:run_checks:"), rows[0].key);
+  });
+
   test("PostToolUse Edit: edit row with the file path", async () => {
     const p = cc({ hook_event_name: "PostToolUse", tool_name: "Edit", tool_input: { file_path: "/a/b.ts" }, tool_response: "ok" });
     await handleHook("claude-code", p, env);
     const rows = await waitRows("SELECT kind, path FROM events WHERE session_id = ?", [p.session_id], 1);
     assert.deepEqual(rows.map((r) => ({ ...r })), [{ kind: "edit", path: "/a/b.ts" }]);
+  });
+
+  // #1453: the Claude Code Edit tool_response holds originalFile; the model sees a short confirmation only.
+  // The edit row counts what reached the model (PRD §12, D-STATS-RET-1), and its body does not keep the old file.
+  test("#1453: PostToolUse Edit with originalFile: edit row bytes and body leave the old file out", async () => {
+    const original = "x".repeat(50000) + "\nconst a = 1;\n";
+    const resp = { filePath: "/a/big.ts", oldString: "const a = 1;", newString: "const a = 2;", originalFile: original, structuredPatch: [{ oldStart: 2, oldLines: 1, newStart: 2, newLines: 1, lines: ["-const a = 1;", "+const a = 2;"] }], userModified: false, replaceAll: false };
+    const p = cc({ hook_event_name: "PostToolUse", tool_name: "Edit", tool_input: { file_path: "/a/big.ts", old_string: "const a = 1;", new_string: "const a = 2;" }, tool_use_id: "toolu_e1453", tool_response: resp });
+    await handleHook("claude-code", p, env);
+    const rows = await waitRows("SELECT kind, path, bytes, sandbox_bytes, returned_bytes, body FROM events WHERE session_id = ?", [p.session_id], 1);
+    assert.equal(rows.length, 1);
+    const r = rows[0];
+    assert.equal(r.kind, "edit");
+    assert.equal(r.path, "/a/big.ts");
+    assert.ok(r.returned_bytes < 1024, "edit row counts " + r.returned_bytes + " B as sent");
+    assert.ok(r.sandbox_bytes < 1024 && r.bytes < 1024, "edit row bytes " + r.bytes + "/" + r.sandbox_bytes);
+    assert.ok(!String(r.body).includes("x".repeat(100)), "edit row body holds originalFile");
   });
 
   test("PostToolUse: clean Read and own ctx_* tool write no row (A25, ADR-0009 §0)", async () => {
@@ -285,10 +357,13 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const src = query("SELECT label, bytes_total FROM sources WHERE session_id = ?", p.session_id);
     // bytes_total is the sum of chunk bytes (store rule): the trailing newline is not a chunk byte.
     assert.equal(src.length, 1);
-    assert.equal(src[0].label, "subagent:Read:0");
+    // D-CC-POINTER-4 (#1342): the label carries the call id (here the adapter's hash id), so two calls stay two sources.
+    assert.ok(src[0].label.startsWith("subagent:Read:") && src[0].label !== "subagent:Read:0", src[0].label);
     assert.ok(src[0].bytes_total >= Buffer.byteLength(text) - 1, "the whole text is indexed, nothing cut");
     // Whole chunks only: the selected chunks, joined by one "\n", make up the body byte for byte.
-    const body = replaced.slice(0, replaced.lastIndexOf("\n" + CCP + "ctx_search(") < 0 ? replaced.length : replaced.lastIndexOf("\n" + CCP + "ctx_search("));
+    // D-CC-POINTER-1: a case C subagent gets a handle line with no ctx tool; the body is all before the last line.
+    assert.equal(replaced.includes("ctx_"), false, replaced);
+    const body = replaced.slice(0, replaced.lastIndexOf("\n"));
     const whole = chunkText(text, "text", REPLACE_CHUNK_BYTES).filter((c) => body.includes(c.text));
     assert.ok(whole.length > 0);
     const joined = whole.reduce((n, c) => n + Buffer.byteLength(c.text), 0) + whole.length - 1;
@@ -375,7 +450,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     assert.ok(Buffer.byteLength(replaced) <= REPLACE_RETURN_BYTES + 512, "within budget plus the more line");
     assert.ok(Buffer.byteLength(replaced) < Buffer.byteLength(text));
     assert.ok(replaced.includes("needle target"));
-    const more = replaced.lastIndexOf("\n" + CCP + "ctx_search(");
+    const more = replaced.lastIndexOf("\nCut, ");
     assert.ok(more > 0, "the more line names ctx_search");
     const body = replaced.slice(0, more);
     // Whole chunks of the plain stdout (not the JSON tool_response): nothing cut, no escaped newlines.
@@ -426,8 +501,8 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     delete p.tool_input.description;
     const out = parsed(await handleHook("claude-code", p, env));
     const replaced = replacedText(out.updatedToolOutput);
-    const more = replaced.slice(replaced.lastIndexOf("\n" + CCP + "ctx_search("));
-    assert.ok(!more.includes('[""]'), "the more line has no empty query: " + more);
+    const more = replaced.slice(replaced.lastIndexOf("\nCut, "));
+    assert.ok(!more.includes('ctx_search({queries:[""]'), "the ranked query is never empty: " + more);
     assert.ok(more.includes("cat big.log"), "the more line queries the command text: " + more);
   });
 
@@ -437,10 +512,46 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
       const out = parsed(await handleHook("claude-code", p, env));
       if (typeof out.updatedToolOutput !== "string") continue; // row has no replace channel for this tool
       const replaced = out.updatedToolOutput;
-      const more = replaced.slice(replaced.lastIndexOf("\n" + CCP + "ctx_search("));
-      assert.ok(!more.includes('[""]'), tool + ": no empty query: " + more);
+      const more = replaced.slice(replaced.lastIndexOf("\nCut, "));
+      // D-1480-STUB-READ-1 (#1480): a whole Read names the ordered read (queries:[""]) as its one call, not its path.
+      if (tool === "Read") {
+        // D-1526-READ-LINES-1 (#1526): and the line names the output's line count.
+        const readLines = bigText(40000).split("\n").length - 1;
+        assert.ok(more.includes(', stored whole. Call ' + CCP + 'ctx_search({queries:[""], source:') && more.includes("}) (all " + readLines + " lines)"), "Read: the ordered read is the one call: " + more);
+        continue;
+      }
+      assert.ok(!more.includes('ctx_search({queries:[""]'), tool + ": the ranked query is never empty: " + more);
       assert.ok(more.includes(want), tool + ": the more line queries " + want + ": " + more);
     }
+  });
+
+  // #1445: "OMP: the replace pointer for `read` uses the tool name as the query". Pi, OMP (`path`, intent `i`) and
+  // OpenCode (`filePath`) read inputs name the file under READ_PATH_KEYS, so the pointer query was that path, not "read".
+  // D-1480-STUB-READ-1 (#1480): a whole read now names the ordered read, queries:[""], which gives the file back in order.
+  test("#1445: a pi, omp or opencode read replace names the ordered read, never the tool name", async () => {
+    const text = Array.from({ length: 300 }, (_, k) => "line " + (k + 1) + " spill payload alpha beta gamma delta " + "x".repeat(30)).join("\n");
+    const cases = [
+      ["omp", { type: "tool_result", sessionId: "s-1445-omp", cwd: repo, toolName: "read", toolCallId: "c1", input: { path: "/tmp/omp-9.log", i: "Reading log file" }, content: [{ type: "text", text }], isError: false }, "/tmp/omp-9.log"],
+      ["pi", { type: "tool_result", sessionId: "s-1445-pi", cwd: repo, toolName: "read", toolCallId: "c2", input: { path: "/tmp/spill-9.log" }, content: [{ type: "text", text }], isError: false }, "/tmp/spill-9.log"],
+      ["opencode", { type: "execute.after", sessionID: "s-1445-oc", directory: repo, tool: "read", args: { filePath: "/tmp/oc-9.log" }, callID: "c3", output: text }, "/tmp/oc-9.log"],
+    ];
+    // The handle line is a string somewhere in the host's JSON reply: walk the parsed reply to it.
+    const pointer = (v) => typeof v === "string" ? (v.includes("queries:[") ? v : null)
+      : v && typeof v === "object" ? Object.values(v).map(pointer).find((x) => x !== null) ?? null : null;
+    const got = {};
+    for (const [agent, raw, want] of cases) {
+      const out = await handleHook(agent, raw, env);
+      assert.equal(out.exitCode, 0);
+      let reply;
+      try { reply = JSON.parse(out.stdout); } catch { reply = out.stdout; } // opencode replies with the text itself
+      const line = pointer(reply);
+      assert.ok(line !== null, agent + ": the read output is replaced with a ctx_search pointer: " + out.stdout.slice(0, 300));
+      assert.ok(Buffer.byteLength(out.stdout) < Buffer.byteLength(text), agent + ": savings stay: the replace is smaller than the output");
+      const at = line.indexOf("queries:[") + 8;
+      const queries = JSON.parse(line.slice(at, line.indexOf("], source:", at) + 1));
+      got[agent] = queries.length === 1 && queries[0] === "" && line.includes(", stored whole. Call ") && !line.includes(want);
+    }
+    assert.deepEqual(got, { omp: true, pi: true, opencode: true }, "each pointer names the ordered read of the stored file");
   });
 
   // D-R41-READ-OFFSET-1 (#1314, joucarvalho): "Read with offset/limit over 4 KB comes back as a 96 B ctx_search pointer".
@@ -471,6 +582,46 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const proj = join(repo, "big.md");
     const q = cc({ hook_event_name: "PostToolUse", tool_name: "Read", tool_input: { file_path: proj }, tool_use_id: "toolu_proj", tool_response: { type: "text", file: { ...own, filePath: proj } } });
     assert.equal(typeof parsed(await handleHook("claude-code", q, env)).updatedToolOutput, "object", "a project file still replaces");
+  });
+
+  // D-R54-OWN-FILE-LINK-1 (#1345, EarthChen): "~/.claude/skills/<skill> is a symlink to a dir outside ~/.claude; a Read of
+  // a >4096 B reference .md is replaced by a ctx_search pointer, the same file in a real dir passes whole".
+  test("D-R54-OWN-FILE-LINK-1: a full Read of a skill reference under a symlinked ~/.claude/skills dir is never replaced (#1345)", async () => {
+    const content = bigText(REPLACE_TRIGGER_BYTES * 3);
+    const n = content.split("\n").length;
+    const target = join(root, "dotfiles", "skills", "linked");
+    mkdirSync(join(target, "references"), { recursive: true });
+    writeFileSync(join(target, "references", "api.md"), content);
+    writeFileSync(join(target, "references", "log.jsonl"), content);
+    mkdirSync(join(root, ".claude", "skills"), { recursive: true });
+    symlinkSync(target, join(root, ".claude", "skills", "linked"));
+    const read = (filePath, id) => cc({ hook_event_name: "PostToolUse", tool_name: "Read", tool_input: { file_path: filePath }, tool_use_id: id, tool_response: { type: "text", file: { filePath, content, numLines: n, startLine: 1, totalLines: n } } });
+    const ref = join(root, ".claude", "skills", "linked", "references", "api.md");
+    assert.equal(parsed(await handleHook("claude-code", read(ref, "toolu_link"), env)), null, "the linked skill reference reaches the model whole");
+    const data = join(root, ".claude", "skills", "linked", "references", "log.jsonl");
+    assert.equal(typeof parsed(await handleHook("claude-code", read(data, "toolu_link_data"), env)).updatedToolOutput, "object", "data through the same link still replaces");
+    const direct = join(target, "references", "api.md");
+    assert.equal(parsed(await handleHook("claude-code", read(direct, "toolu_link_direct"), env)), null, "the link target read by its own path is the same installed skill (D-1578-OWN-LINK-SOURCE-1)");
+    // A ".." step through the link: path.resolve folds it to ~/.claude/skills/outside.md, the OS reads
+    // dotfiles/skills/outside.md. That file is not an own file, so the Read still replaces (review r54 round 2).
+    writeFileSync(join(root, "dotfiles", "skills", "outside.md"), content);
+    const dotdot = [root, ".claude", "skills", "linked", "..", "outside.md"].join(sep);
+    assert.equal(typeof parsed(await handleHook("claude-code", read(dotdot, "toolu_link_dotdot"), env)).updatedToolOutput, "object", "a .. step through the link still replaces");
+  });
+
+  // #1404: "OpenCode: the skill tool result over 4096 B is replaced by a ctx_search pointer, so skills never load in
+  // full". A skill load is instructions the model must read whole (README: "a loaded skill joins the prompt in full"),
+  // as on Claude Code, whose PostToolUse matcher leaves Skill out. A shell output of the same size still replaces.
+  test("#1404: an OpenCode skill tool result over the trigger reaches the model whole; bash still replaces", async () => {
+    const body = "<skill_content name=\"deploy\">\n# Skill: deploy\n" + bigText(REPLACE_TRIGGER_BYTES * 3) + "</skill_content>\n";
+    assert.ok(Buffer.byteLength(body) > REPLACE_TRIGGER_BYTES);
+    const after = (tool, args, callID) => ({ type: "execute.after", sessionID: "s-1404", directory: repo, tool, args, callID, output: body });
+    const skill = await handleHook("opencode", after("skill", { name: "deploy" }, "call_skill"), env);
+    assert.deepEqual(skill, { stdout: "", exitCode: 0 }, "the skill body is left as the host made it");
+    const shell = await handleHook("opencode", after("bash", { command: "cat big.md" }, "call_bash"), env);
+    assert.equal(shell.exitCode, 0);
+    assert.ok(shell.stdout.includes("ctx_search"), "a bash output of the same size still gets the pointer");
+    assert.ok(Buffer.byteLength(shell.stdout) < Buffer.byteLength(body), "savings stay: bash output shrinks");
   });
 
   test("D-M7-RR-1: main-agent replace above SYNC_INDEX_MAX_BYTES: in-memory selection, detached index", async () => {
@@ -507,6 +658,33 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     assert.equal(s.produced, Buffer.byteLength(text));
     assert.equal(s.returned, Buffer.byteLength(replaced));
     assert.ok(s.saved > 0, "Saved > 0 for the replaced call: " + reply.text);
+  });
+
+  // #1437: every output the hook replaced counts in ctx_stats (PRD §12 one formula, D-STATS-VALUE-1 (2)), also a
+  // clean Read, which has no journal kind of its own (A25 covered the compaction journal, not the saving).
+  test("#1437: a replaced Read journals a row with its bytes, and ctx_stats shows the saving", async () => {
+    const text = bigText(160000);
+    const p = cc({ hook_event_name: "PostToolUse", tool_name: "Read", tool_input: { file_path: "/big.log", description: "needle target" }, tool_use_id: "toolu_r1437", tool_response: text });
+    const out = parsed(await handleHook("claude-code", p, env));
+    const replaced = replacedText(out.updatedToolOutput);
+    const rows = await waitRows("SELECT sandbox_bytes, returned_bytes FROM events WHERE session_id = ? AND tool = 'Read'", [p.session_id], 1);
+    assert.deepEqual(rows.map((r) => ({ ...r })), [{ sandbox_bytes: Buffer.byteLength(text), returned_bytes: Buffer.byteLength(replaced) }]);
+    const s = statsSession((await ctxStats.handler({}, searchCtx(p.session_id))).text, p.session_id);
+    assert.deepEqual(s, { produced: Buffer.byteLength(text), returned: Buffer.byteLength(replaced), saved: Buffer.byteLength(text) - Buffer.byteLength(replaced) });
+  });
+
+  // #1437: "By agent" shows each subagent type under its host; the host row stays the sum of all its calls.
+  test("#1437: a replaced subagent call shows as its own row under the host in ctx_stats By agent", async () => {
+    const text = bigText(160000);
+    const p = cc({ hook_event_name: "PostToolUse", agent_id: "sub-1437", agent_type: "sheller", tool_name: "Bash", tool_input: { command: "cat big.log", description: "needle target" }, tool_use_id: "toolu_s1437", tool_response: { stdout: text, stderr: "", interrupted: false, isImage: false } });
+    const replaced = replacedText(parsed(await handleHook("claude-code", p, env)).updatedToolOutput);
+    await waitRows("SELECT 1 FROM events WHERE session_id = ? AND kind = 'cmd'", [p.session_id], 1);
+    const reply = (await ctxStats.handler({}, searchCtx(p.session_id))).text;
+    const line = reply.split("\n").find((l) => l.startsWith("| agent claude-code/sheller |"));
+    assert.ok(line !== undefined, "no subagent row in the table: " + reply);
+    const [made, sent] = line.split("|").slice(2, 4).map((c) => Number(c.trim().split(" ")[0]));
+    assert.ok(made >= Buffer.byteLength(text) && sent >= Buffer.byteLength(replaced), line);
+    assert.ok(reply.slice(reply.indexOf("By agent (this project)")).includes("\n    sheller "), "report row under the host: " + reply);
   });
 
   test("D-STATS-RET-1: an allowed small output journals returned_bytes = its bytes", async () => {
@@ -553,7 +731,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const p = mainBashPost(text);
     const out = parsed(await handleHook("claude-code", p, env));
     const replaced = replacedText(out.updatedToolOutput);
-    const more = replaced.lastIndexOf("\n" + CCP + "ctx_search(");
+    const more = replaced.lastIndexOf("\nCut, ");
     assert.ok(more > 0, "the more line names ctx_search");
     assert.ok(Buffer.byteLength(replaced.slice(0, more)) <= REPLACE_RETURN_BYTES);
     assert.ok(replaced.includes("needle target"));
@@ -592,6 +770,326 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const u = out.updatedToolOutput;
     assert.deepEqual({ ...u, content: 0 }, { ...resp, content: 0 });
     assert.ok(Buffer.byteLength(u.content) < Buffer.byteLength(resp.content) && u.content.includes("needle target"));
+  });
+
+  // D-1372-ORDERED-READ-1 (#1372, @limekiln): an external MCP tool returns one JSON document the agent needs whole.
+  // The replace keeps its stub (no new bytes on any replace); the way back is the pointer call, then each More: line.
+  // On main 47b03fcc that walk took 113 calls for 24,575 B (5 chunks of 48 B a page) and left 77% of a one-line JSON
+  // document unreachable. The pointer call now reads the document in order: at most ceil(S / OUTPUT_CAP) calls.
+  const DOC_RECORDS = Array.from({ length: 80 }, (_, i) => ({ id: "rec-" + String(i).padStart(4, "0"), title: "Item number " + i + " of the catalog",
+    status: i % 3 ? "open" : "closed", owner: "team-" + (i % 7), score: (i * 37) % 101, tags: ["alpha", "beta" + (i % 5)],
+    note: "end-" + String(i).padStart(4, "0") + " lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod" }));
+  const DOC_PRETTY = JSON.stringify({ kind: "document", count: 80, records: DOC_RECORDS }, null, 2);
+  const DOC_COMPACT = JSON.stringify({ kind: "document", count: 80, records: DOC_RECORDS });
+  const DOC_TOOL = "mcp__example__get_document";
+  // A call line (handle line or More: line) as arguments: keys unquoted, values JSON.
+  const callArgs = (line) => {
+    let t = line.slice(line.indexOf("ctx_search({") + "ctx_search(".length);
+    t = t.slice(0, t.indexOf("})") + 1);
+    for (const k of ["queries", "scope", "source", "offset"]) t = t.split("{" + k + ":").join('{"' + k + '":').split(", " + k + ":").join(', "' + k + '":');
+    return JSON.parse(t);
+  };
+
+  function replaceDoc(text, n) {
+    return cc({ hook_event_name: "PostToolUse", tool_name: DOC_TOOL, tool_input: {}, tool_use_id: "toolu_01Doc1372" + n, tool_response: [{ type: "text", text }] });
+  }
+
+  test("D-1372-ORDERED-READ-1 (#1372): the replace stub of an MCP JSON document is unchanged, byte for byte", async () => {
+    for (const [text, body] of [[DOC_PRETTY, '      "status": "open",\n\n        "beta4"\n      ],\n\n    }\n  ]\n}\n'], [DOC_COMPACT, ""]]) {
+      const p = replaceDoc(text, text.length);
+      const out = parsed(await handleHook("claude-code", p, env));
+      const replaced = out.updatedToolOutput[0].text;
+      const src = query("SELECT id FROM sources WHERE session_id = ?", p.session_id);
+      assert.equal(src.length, 1);
+      const id = "s" + Number(src[0].id).toString(36);
+      const handle = "Cut, " + Buffer.byteLength(text) + " B. Call " + CCP + "ctx_search({queries:[" + JSON.stringify(DOC_TOOL) + "], source:" + JSON.stringify(id) + "}) ([\"\"] in order)";
+      const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), SEARCH_WRAPPER_FILE), id, DOC_TOOL, realpathSync.native(repo));
+      assert.equal(replaced, body + handle + twin);
+    }
+  });
+
+  test("D-1372-ORDERED-READ-1 (#1372): the pointer and its More: lines give back the whole MCP JSON document in ceil(S / OUTPUT_CAP) calls", async () => {
+    for (const text of [DOC_PRETTY, DOC_COMPACT]) {
+      const S = Buffer.byteLength(text);
+      const p = replaceDoc(text, "w" + text.length);
+      const out = parsed(await handleHook("claude-code", p, env));
+      const replaced = out.updatedToolOutput[0].text;
+      const ctx = { project: resolveProject("claude-code", { env, argv: [], cwd: repo }), sessionId: p.session_id, turn: 1, signal: new AbortController().signal };
+      let args = callArgs(replaced.slice(replaced.lastIndexOf("\n") + 1));
+      let got = "";
+      let calls = 0;
+      let bytes = 0;
+      while (args !== null && calls < 200) {
+        const r = await ctxSearch.handler(args, ctx);
+        calls++;
+        bytes += Buffer.byteLength(r.text);
+        assert.equal(r.isError, false, r.text.slice(0, 300));
+        assert.ok(Buffer.byteLength(r.text) <= OUTPUT_CAP, "a reply fits OUTPUT_CAP: " + Buffer.byteLength(r.text));
+        // An ordered page: one head line, the next stored bytes, then a More: line when bytes are left.
+        const body = r.text.slice(r.text.indexOf("\n") + 1);
+        const more = body.lastIndexOf("\nMore: ");
+        got += more < 0 ? body : body.slice(0, more);
+        args = more < 0 ? null : callArgs(body.slice(more + 1));
+      }
+      const label = S + " B " + (text === DOC_PRETTY ? "pretty" : "compact");
+      assert.ok(got === text, label + ": the agent holds the whole document, byte for byte, after " + calls + " calls (" + Buffer.byteLength(got) + " B put together)");
+      assert.ok(calls <= Math.ceil(S / OUTPUT_CAP) + 1 && calls <= 2, label + ": " + calls + " calls");
+      assert.ok(bytes <= S + calls * 512, label + ": " + bytes + " reply bytes for the document");
+    }
+  });
+
+  // D-0027-LOSTBET-1 (ADR-0027 D3, RC4, FR5, AC4): the hook remembers a lost bet for the rest of the session. A lost bet
+  // is (b) a ranged Read of a file after its full Read was replaced in the same session, or (a) ctx_search page-ins on a
+  // replaced source that reach 50% or more of its bytes. Then a later output with the same tool key (Read: the path,
+  // Bash: the command, MCP: server + tool) passes whole up to OUTPUT_CAP. Another key, a new session, an output over
+  // OUTPUT_CAP (ADR-0008) and the first output after a compaction are replaced as before.
+  // Repro on main e84bc8fc and npm 2.2.2 (tickets r92-9002): the second full Read of F in S1 was replaced again.
+  const lostBetSession = () => "s-lostbet-" + Math.random().toString(36).slice(2);
+  function readPost(sessionId, filePath, content, range = {}) {
+    const n = content.split("\n").length;
+    return { session_id: sessionId, cwd: repo, hook_event_name: "PostToolUse", tool_name: "Read", tool_input: { file_path: filePath, ...range },
+      tool_use_id: "toolu_lb" + Math.random().toString(36).slice(2), tool_response: { type: "text", file: { filePath, content, numLines: n, startLine: 1, totalLines: n } } };
+  }
+  async function readOut(sessionId, filePath, content, range) {
+    return parsed(await handleHook("claude-code", readPost(sessionId, filePath, content, range), env));
+  }
+
+  test("D-0027-LOSTBET-1 (AC4 case b): after a ranged Read follows a replaced full Read of F, the next full Read of F in the session passes whole", async () => {
+    const content = bigText(REPLACE_TRIGGER_BYTES * 2);
+    assert.ok(Buffer.byteLength(content) > REPLACE_TRIGGER_BYTES && Buffer.byteLength(content) <= OUTPUT_CAP);
+    const F = join(repo, "lostbet-f.ts");
+    const G = join(repo, "lostbet-g.ts");
+    const S1 = lostBetSession();
+    assert.equal(typeof (await readOut(S1, F, content)).updatedToolOutput, "object", "the first full Read of F is a bet: replaced");
+    assert.equal(await readOut(S1, F, content, { offset: 120, limit: 40 }), null, "the ranged Read of F reaches the model whole (D-R41-READ-OFFSET-1)");
+    assert.equal(await readOut(S1, F, content), null, "the bet on F was lost in S1: the next full Read of F passes whole");
+    assert.equal(typeof (await readOut(S1, G, content)).updatedToolOutput, "object", "a full Read of another file G in S1 is still replaced");
+    assert.equal(typeof (await readOut(lostBetSession(), F, content)).updatedToolOutput, "object", "in a new session F is replaced again");
+  });
+
+  test("D-0027-LOSTBET-1 (AC4): after a lost bet, a full Read over OUTPUT_CAP is still replaced (ADR-0008)", async () => {
+    const content = bigText(OUTPUT_CAP * 2);
+    const F = join(repo, "lostbet-big.ts");
+    const S1 = lostBetSession();
+    assert.equal(typeof (await readOut(S1, F, content)).updatedToolOutput, "object");
+    assert.equal(await readOut(S1, F, content, { offset: 1, limit: 2000 }), null);
+    assert.equal(typeof (await readOut(S1, F, content)).updatedToolOutput, "object", "over OUTPUT_CAP the full Read stays replaced");
+  });
+
+  test("D-0027-LOSTBET-1 (AC4): a compaction clears the lost-bet marks of the session", async () => {
+    const content = bigText(REPLACE_TRIGGER_BYTES * 2);
+    const F = join(repo, "lostbet-compact.ts");
+    const S1 = lostBetSession();
+    assert.equal(typeof (await readOut(S1, F, content)).updatedToolOutput, "object");
+    assert.equal(await readOut(S1, F, content, { offset: 10, limit: 20 }), null);
+    assert.equal(await readOut(S1, F, content), null, "the lost bet on F holds before the compaction");
+    await handleHook("claude-code", { session_id: S1, cwd: repo, hook_event_name: "PreCompact", trigger: "auto" }, env);
+    await handleHook("claude-code", { session_id: S1, cwd: repo, hook_event_name: "SessionStart", source: "compact" }, env);
+    assert.equal(typeof (await readOut(S1, F, content)).updatedToolOutput, "object", "after the compaction the full Read of F is a bet again");
+  });
+
+  test("D-0027-LOSTBET-1 (AC4 case a): a ctx_search page-in of 50% or more of a replaced MCP or Bash output marks its tool key", async () => {
+    const doc = JSON.stringify({ kind: "document", records: DOC_RECORDS.slice(0, 30) });
+    const log = bigText(REPLACE_TRIGGER_BYTES * 2);
+    for (const s of [doc, log]) assert.ok(Buffer.byteLength(s) > REPLACE_TRIGGER_BYTES && Buffer.byteLength(s) <= OUTPUT_CAP);
+    const mcp = (sessionId, tool) => ({ session_id: sessionId, cwd: repo, hook_event_name: "PostToolUse", tool_name: tool, tool_input: {},
+      tool_use_id: "toolu_lbm" + Math.random().toString(36).slice(2), tool_response: [{ type: "text", text: doc }] });
+    const bash = (sessionId, command) => ({ session_id: sessionId, cwd: repo, hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command },
+      tool_use_id: "toolu_lbb" + Math.random().toString(36).slice(2), tool_response: { stdout: log, stderr: "", interrupted: false, isImage: false } });
+    const pointerText = (out) => (Array.isArray(out.updatedToolOutput) ? out.updatedToolOutput[0].text : replacedText(out.updatedToolOutput));
+    const cases = [
+      { name: "MCP", same: (sid) => mcp(sid, "mcp__lostbet__get_document"), other: (sid) => mcp(sid, "mcp__lostbet__list_documents") },
+      { name: "Bash", same: (sid) => bash(sid, "make lostbet-build"), other: (sid) => bash(sid, "make lostbet-check") },
+    ];
+    for (const c of cases) {
+      const S1 = lostBetSession();
+      const first = parsed(await handleHook("claude-code", c.same(S1), env));
+      assert.notEqual(first, null, c.name + ": the first output is a bet: replaced");
+      const pointer = pointerText(first).split("\n").find((l) => l.includes(CCP + "ctx_search({"));
+      assert.ok(pointer !== undefined, c.name + ": the stub names the ctx_search call");
+      const ctx = { project: resolveProject("claude-code", { env, argv: [], cwd: repo }), sessionId: S1, turn: 2, signal: new AbortController().signal };
+      let args = callArgs(pointer);
+      let paged = 0;
+      for (let calls = 0; args !== null && calls < 4; calls++) {
+        const r = await ctxSearch.handler(args, ctx);
+        assert.equal(r.isError, false, r.text.slice(0, 300));
+        const more = r.text.lastIndexOf("\nMore: ");
+        paged += Buffer.byteLength(r.text.slice(r.text.indexOf("\n") + 1, more < 0 ? undefined : more));
+        args = more < 0 ? null : callArgs(r.text.slice(more + 1));
+      }
+      const size = Buffer.byteLength(c.name === "MCP" ? doc : log);
+      assert.ok(paged * 2 >= size, c.name + ": the page-in reached " + paged + " of " + size + " B, a lost bet");
+      assert.equal(parsed(await handleHook("claude-code", c.same(S1), env)), null, c.name + ": the bet on this key was lost in S1: the next output passes whole");
+      assert.notEqual(parsed(await handleHook("claude-code", c.other(S1), env)), null, c.name + ": another key in S1 is still replaced");
+      assert.notEqual(parsed(await handleHook("claude-code", c.same(lostBetSession()), env)), null, c.name + ": in a new session the key is replaced again");
+    }
+  });
+
+  // #1507 (@dennisme, ADR-0027 D3 and FR5 "the tool key or file is marked", D-0027-LOSTBET-1 case a, D-1480-STUB-READ-1):
+  // a whole Read is replaced, the agent calls the one read-back the stub names (queries:[""] in order), gets 100% of the
+  // file, and the bet on that file is lost in the session. The next whole Read of the same file passes whole, on every
+  // replace host and path shape: claude-code absolute (short, and past the 80-char label cut), pi and omp relative to
+  // the cwd, opencode filePath, copilot-cli view. The lost-bet key is the read path resolved against the cwd, the same
+  // key case b writes. The stub bytes stay: the path never enters the stub or its budget.
+  // Repro on npm 2.2.18 and main d3cd0761 (tickets r136-1507): every host cut the second whole Read again, because the
+  // source label of a read is "<Tool>:#<call id>" with no path, so the ordered read had no key to mark.
+  test("#1507 D-0027-LOSTBET-1 (AC4 case a): an ordered ctx_search read-back of a replaced whole Read marks its file on every replace host", async () => {
+    const content = bigText(REPLACE_TRIGGER_BYTES * 2);
+    assert.ok(Buffer.byteLength(content) > REPLACE_TRIGGER_BYTES && Buffer.byteLength(content) <= OUTPUT_CAP);
+    const deep = join(repo, "lb1507", "a-directory-name-long-enough", "to-pass-the-source-label-cut");
+    mkdirSync(deep, { recursive: true });
+    const longAbs = join(deep, "lostbet-1507-long.ts");
+    assert.ok(("Read:" + longAbs).length > 80, "the path is past the label cut: " + longAbs.length);
+    const id = () => Math.random().toString(36).slice(2, 10);
+    const n = content.split("\n").length;
+    const cases = [
+      { agent: "claude-code", name: "claude-code short", file: "lb1507-cc.ts", raw: (sid, f) => ({ session_id: sid, cwd: repo, hook_event_name: "PostToolUse", tool_name: "Read",
+        tool_input: { file_path: join(repo, f) }, tool_use_id: "toolu_" + id(), tool_response: { type: "text", file: { filePath: join(repo, f), content, numLines: n, startLine: 1, totalLines: n } } }) },
+      { agent: "claude-code", name: "claude-code long", file: longAbs.slice(repo.length + 1), raw: (sid, f) => ({ session_id: sid, cwd: repo, hook_event_name: "PostToolUse", tool_name: "Read",
+        tool_input: { file_path: join(repo, f) }, tool_use_id: "toolu_" + id(), tool_response: { type: "text", file: { filePath: join(repo, f), content, numLines: n, startLine: 1, totalLines: n } } }) },
+      { agent: "pi", name: "pi relative", file: "lb1507-pi.ts", raw: (sid, f) => ({ type: "tool_result", sessionId: sid, cwd: repo, toolName: "read", toolCallId: "functions.read:" + id(),
+        input: { path: f }, content: [{ type: "text", text: content }], isError: false }) },
+      { agent: "omp", name: "omp relative", file: "lb1507-omp.ts", raw: (sid, f) => ({ type: "tool_result", sessionId: sid, cwd: repo, toolName: "read", toolCallId: "c" + id(),
+        input: { path: f, i: "Reading the file" }, content: [{ type: "text", text: content }], isError: false }) },
+      { agent: "opencode", name: "opencode filePath", file: "lb1507-oc.ts", raw: (sid, f) => ({ type: "execute.after", sessionID: sid, directory: repo, tool: "read",
+        args: { filePath: join(repo, f) }, callID: "call_" + id(), output: content }) },
+      { agent: "copilot-cli", name: "copilot-cli view", file: "lb1507-cp.ts", raw: (sid, f) => ({ hookEventName: "postToolUse", sessionId: sid, timestamp: 1, cwd: repo,
+        toolName: "view", toolArgs: { path: join(repo, f) }, toolResult: { resultType: "success", textResultForLlm: content } }) },
+    ];
+    // The handle line is a string somewhere in the host's reply (JSON, or the text itself on opencode, pi and omp).
+    const pointer = (v) => typeof v === "string" ? (v.includes("ctx_search({") ? v.split("\n").find((l) => l.includes("ctx_search({")) : null)
+      : v && typeof v === "object" ? Object.values(v).map(pointer).find((x) => x !== null) ?? null : null;
+    const stubOf = (out, file) => {
+      assert.equal(out.exitCode, 0);
+      if (out.stdout === "") return null;
+      let reply;
+      try { reply = JSON.parse(out.stdout); } catch { reply = out.stdout; }
+      const line = pointer(reply);
+      // The stub with the file path (the host may echo it, e.g. claude-code file.filePath) and the source id written
+      // as fixed marks, so two reads of one content with paths of other lengths compare byte for byte.
+      const at = line === null ? -1 : line.indexOf("source:") + 8;
+      const src = at < 0 ? "" : line.slice(at, line.indexOf('"', at));
+      let flat = out.stdout;
+      for (const p of [JSON.stringify(join(repo, file)).slice(1, -1), join(repo, file), file]) flat = flat.split(p).join("<F>");
+      for (const [a, b] of [['\\"' + src + '\\"', '\\"<S>\\"'], ['"' + src + '"', '"<S>"'], [" " + src + " ", " <S> "]]) flat = flat.split(a).join(b);
+      return { bytes: Buffer.byteLength(out.stdout), flat, line };
+    };
+    const longer = (file) => {
+      const cut = Math.max(file.lastIndexOf("/"), file.lastIndexOf(sep)) + 1;
+      return file.slice(0, cut) + "a-longer-file-name-" + file.slice(cut);
+    };
+    const got = {};
+    for (const c of cases) {
+      writeFileSync(join(repo, c.file), content);
+      writeFileSync(join(repo, longer(c.file)), content);
+      const S1 = lostBetSession();
+      const first = stubOf(await handleHook(c.agent, c.raw(S1, c.file), env), c.file);
+      assert.ok(first !== null && first.line !== null, c.name + ": the first whole read is a bet: replaced with the read-back call");
+      assert.ok(first.bytes < Buffer.byteLength(content), c.name + ": savings stay: the stub is smaller than the file");
+      assert.ok(first.line.includes('ctx_search({queries:[""], source:'), c.name + ": the stub names the ordered read: " + first.line);
+      const project = resolveProject(c.agent, { env, argv: [], cwd: repo, piCwd: c.agent === "pi" || c.agent === "omp" ? repo : undefined });
+      const ctx = { project, sessionId: S1, turn: 2, signal: new AbortController().signal };
+      let args = callArgs(first.line);
+      let paged = 0;
+      for (let calls = 0; args !== null && calls < 4; calls++) {
+        const r = await ctxSearch.handler(args, ctx);
+        assert.equal(r.isError, false, r.text.slice(0, 300));
+        assert.ok(r.text.startsWith("Source "), c.name + ": the read-back is the ordered read: " + r.text.slice(0, 200));
+        const more = r.text.lastIndexOf("\nMore: ");
+        paged += Buffer.byteLength(r.text.slice(r.text.indexOf("\n") + 1, more < 0 ? undefined : more));
+        args = more < 0 ? null : callArgs(r.text.slice(more + 1));
+      }
+      assert.ok(paged * 2 >= Buffer.byteLength(content), c.name + ": the read-back reached " + paged + " B, a lost bet");
+      const second = stubOf(await handleHook(c.agent, c.raw(S1, c.file), env), c.file);
+      got[c.name] = second === null ? "whole" : "cut " + second.bytes + " B";
+      assert.notEqual(stubOf(await handleHook(c.agent, c.raw(lostBetSession(), c.file), env), c.file), null, c.name + ": in a new session the file is replaced again");
+      // The stub does not grow with the path: a read of the same content under a longer name, in a new session, gives
+      // the same stub once the path itself is written <F>. A path in the label or its budget would show here.
+      const other = stubOf(await handleHook(c.agent, c.raw(lostBetSession(), longer(c.file)), env), longer(c.file));
+      assert.ok(other !== null, c.name + ": the longer name is replaced");
+      assert.equal(other.flat, first.flat, c.name + ": the stub bytes stay, whatever the path length");
+    }
+    assert.deepEqual(got, Object.fromEntries(cases.map((c) => [c.name, "whole"])), "the bet on each file was lost in S1: the next whole read passes whole");
+  });
+
+  // D-1402-PLUGIN-CALL-1 (#1402): a plugin mod's $.mcp.call gets a toolu_plugin_ id from the host, and its result goes
+  // back to the mod only, never to the model. The mod gets the output whole (it may JSON.parse it); the text is indexed.
+  test("D-1402-PLUGIN-CALL-1: a large MCP result of a plugin call (toolu_plugin_) reaches the mod whole and is indexed", async () => {
+    const rows = Array.from({ length: 120 }, (_, i) => ({ id: i, title: "needle target werk " + i, body: "x".repeat(40) }));
+    const text = JSON.stringify({ items: rows });
+    assert.ok(Buffer.byteLength(text) > REPLACE_TRIGGER_BYTES);
+    const p = cc({ hook_event_name: "PostToolUse", tool_name: "mcp__lazi__meine_werke_liste", tool_input: {},
+      tool_use_id: "toolu_plugin_b25e726b9ce6495b9be4eb7224a5e1b1", tool_response: [{ type: "text", text }] });
+    const out = await handleHook("claude-code", p, env);
+    assert.deepEqual(out, { stdout: "", exitCode: 0 }, "the plugin call got a replace: " + out.stdout.slice(0, 200));
+    const src = await waitRows("SELECT label FROM sources WHERE session_id = ?", [p.session_id], 1);
+    assert.equal(src.length, 1, "the plugin call output is indexed");
+    assert.ok(src[0].label.includes("toolu_plugin_b25e726b9ce6495b9be4eb7224a5e1b1"), src[0].label);
+  });
+
+  test("D-1402-PLUGIN-CALL-1: the same MCP result of a model call (toolu_01) is still replaced", async () => {
+    const rows = Array.from({ length: 120 }, (_, i) => ({ id: i, title: "needle target werk " + i, body: "x".repeat(40) }));
+    const text = JSON.stringify({ items: rows });
+    const p = cc({ hook_event_name: "PostToolUse", tool_name: "mcp__lazi__meine_werke_liste", tool_input: {},
+      tool_use_id: "toolu_01AbCdEf", tool_response: [{ type: "text", text }] });
+    const out = parsed(await handleHook("claude-code", p, env));
+    assert.ok(Array.isArray(out.updatedToolOutput) && out.updatedToolOutput[0].type === "text");
+    assert.ok(Buffer.byteLength(out.updatedToolOutput[0].text) < Buffer.byteLength(text), "the model call is replaced");
+  });
+
+  // D-1471-SCRIPT-CALL-1 (#1471, #1418): in Code Mode a script calls tools, and the host gives each such call an id that
+  // starts with repl_ or toolu_cc_ (Claude Code 2.1.331 binary: function Dmt(_){return _.startsWith("repl_")||
+  // _.startsWith("toolu_cc_")}). The result goes back to the script, not to the model, so the script gets it whole and
+  // the text is indexed. Payload: the issue's repro, Bash `seq 1 3000` (13893 B), and Read, Grep and MCP shapes.
+  const SEQ_3000 = Array.from({ length: 3000 }, (_, i) => String(i + 1)).join("\n") + "\n";
+  function scriptCallPosts(id) {
+    const n = SEQ_3000.split("\n").length;
+    return {
+      Bash: cc({ hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command: "seq 1 3000" }, tool_use_id: id,
+        tool_response: { stdout: SEQ_3000, stderr: "", interrupted: false, isImage: false } }),
+      Read: cc({ hook_event_name: "PostToolUse", tool_name: "Read", tool_input: { file_path: "/proj/mid.txt" }, tool_use_id: id,
+        tool_response: { type: "text", file: { filePath: "/proj/mid.txt", content: SEQ_3000, numLines: n, startLine: 1, totalLines: n } } }),
+      Grep: cc({ hook_event_name: "PostToolUse", tool_name: "Grep", tool_input: { pattern: "0" }, tool_use_id: id,
+        tool_response: { mode: "content", numFiles: 1, filenames: [], content: SEQ_3000, numLines: n } }),
+      MCP: cc({ hook_event_name: "PostToolUse", tool_name: "mcp__tix__list", tool_input: {}, tool_use_id: id,
+        tool_response: [{ type: "text", text: SEQ_3000 }] }),
+    };
+  }
+
+  test("D-1471-SCRIPT-CALL-1: a Code Mode script call (repl_, toolu_cc_) gets its large Bash, Read, Grep and MCP result whole, and it is indexed", async () => {
+    assert.equal(Buffer.byteLength(SEQ_3000), 13893, "the issue's seq 1 3000 output");
+    assert.ok(Buffer.byteLength(SEQ_3000) > REPLACE_TRIGGER_BYTES);
+    for (const id of ["repl_89caaca3-5d1e-4c2b-9f0a-1b2c3d4e5f60", "toolu_cc_6710359f2a7b4c8d"]) {
+      for (const [name, p] of Object.entries(scriptCallPosts(id))) {
+        const out = await handleHook("claude-code", p, env);
+        assert.deepEqual(out, { stdout: "", exitCode: 0 }, name + " " + id + ": the script got a replace: " + out.stdout.slice(0, 160));
+        const src = await waitRows("SELECT label FROM sources WHERE session_id = ?", [p.session_id], 1);
+        assert.equal(src.length, 1, name + " " + id + ": the script call output is indexed");
+        assert.ok(src[0].label.includes(id), src[0].label);
+      }
+    }
+  });
+
+  test("D-1471-SCRIPT-CALL-1: the model's own call (toolu_01) of the same outputs is still replaced", async () => {
+    for (const [name, p] of Object.entries(scriptCallPosts("toolu_01AbCdEf"))) {
+      const out = parsed(await handleHook("claude-code", p, env));
+      assert.notEqual(out, null, name + ": the model call is replaced");
+      assert.ok(Buffer.byteLength(JSON.stringify(out.updatedToolOutput)) < Buffer.byteLength(SEQ_3000), name + ": the replace is smaller");
+    }
+  });
+
+  // D-1471-SCRIPT-CALL-2 (#1418 side note): a script's own Read of a large file (for example an output the host saved
+  // to a file) returns to the script too, so it is not denied. The model's own Read of the same file still is.
+  test("D-1471-SCRIPT-CALL-2: PreToolUse Read of a large file from a script (repl_, toolu_cc_) is allowed; the model's Read (toolu_) is denied", async () => {
+    const big = join(repo, "script-read.log");
+    writeFileSync(big, "y".repeat(OUTPUT_CAP * 2));
+    const pre = (id) => cc({ hook_event_name: "PreToolUse", tool_name: "Read", tool_input: { file_path: big }, tool_use_id: id });
+    for (const id of ["repl_d6a94406-1111-2222-3333-444455556666", "toolu_cc_d6a94406"]) {
+      const out = await handleHook("claude-code", pre(id), env);
+      assert.deepEqual(out, { stdout: "", exitCode: 0 }, id + ": the script's Read was denied: " + out.stdout.slice(0, 160));
+    }
+    const d = parsed(await handleHook("claude-code", pre("toolu_01Model"), env));
+    assert.equal(d.permissionDecision, "deny", "the model's Read is still denied");
   });
 
   test("D-M7-RR-1: rows with no replace (codex, qwen) keep their one path: large PostToolUse is the empty allow", async () => {
@@ -660,7 +1158,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const text = bigText(16000);
     const out = parsed(await handleHook("claude-code", mainBashPost(text), env));
     const replaced = replacedText(out.updatedToolOutput);
-    const more = replaced.lastIndexOf("\n" + CCP + "ctx_search(");
+    const more = replaced.lastIndexOf("\nCut, ");
     assert.ok(more > 0, "the more line names ctx_search");
     assert.ok(Buffer.byteLength(replaced.slice(0, more)) <= 512);
     assert.ok(replaced.includes("needle target"));
@@ -673,7 +1171,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const text = bigText(16000);
     const out = parsed(await handleHook("claude-code", mainBashPost(text), env));
     const replaced = replacedText(out.updatedToolOutput);
-    const more = replaced.lastIndexOf("\n" + CCP + "ctx_search(");
+    const more = replaced.lastIndexOf("\nCut, ");
     assert.ok(more > 0, "the more line names ctx_search");
     assert.ok(Buffer.byteLength(replaced.slice(0, more)) <= 96);
     assert.ok(replaced.includes("needle target"));
@@ -696,7 +1194,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     post.tool_input = { command: "cat data/part1.txt" };
     const out = parsed(await handleHook("claude-code", post, env));
     const replaced = replacedText(out.updatedToolOutput);
-    const more = replaced.lastIndexOf("\n" + CCP + "ctx_search(");
+    const more = replaced.lastIndexOf("\nCut, ");
     assert.ok(more > 0, "the more line names ctx_search");
     assert.ok(Buffer.byteLength(replaced.slice(0, more)) <= REPLACE_RETURN_BYTES);
     assert.ok(replaced.includes("SECRET-1 value=qz7k2m9x"), "the prompt term selects the asked-for line");
@@ -729,6 +1227,9 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
       assert.ok(replaced.includes("SECRET-2 value=late9x7q"), "the line past the head comes back: " + replaced);
       const src = await waitRows("SELECT bytes_total FROM sources WHERE session_id = ?", [p.session_id], 1);
       assert.ok(src[0].bytes_total >= Buffer.byteLength(full) - 1, "the whole file is indexed");
+      // D-CC-POINTER-6 (#1406): the pointer names the file the host persisted, so the agent can Read it in ranges.
+      assert.ok(replaced.includes(PERSISTED_FILE_LINE(file)), "D-CC-POINTER-6: the pointer names the persisted file: " + replaced);
+      assert.ok(Buffer.byteLength(replaced) < Buffer.byteLength(full) / 10, "D-CC-POINTER-6: the replace stays small, the file is not inlined");
       const q = mainBashPost(head, "");
       q.tool_input = { command: "cat data/part2.txt" };
       q.tool_response = { stdout: head, stderr: "", interrupted: false, persistedOutputPath: join(dir, "none.txt"), persistedOutputSize: Buffer.byteLength(full) };
@@ -763,6 +1264,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
         p.tool_response = { stdout: head, stderr: "", interrupted: false, persistedOutputPath: file, persistedOutputSize: Buffer.byteLength(secret) };
         const out = replacedText(parsed(await handleHook("claude-code", p, env)).updatedToolOutput);
         assert.equal(out.includes("k8w2p0zq"), false, "not read: " + file);
+        assert.equal(out.includes(file), false, "D-CC-POINTER-6: a refused path is not named: " + file);
       }
       assert.equal(lastHookError(env)?.stage, "persisted-output", "doctor sees the refused path in hook-errors.log");
     } finally {
@@ -786,12 +1288,159 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const nl = replaced.lastIndexOf("\n");
     assert.ok(nl > 0, "a body, then the handle line");
     const intent = p.tool_input.description ?? p.tool_input.command;
-    const golden = CCP + "ctx_search({queries:[" + JSON.stringify(intent) + "], source:" + JSON.stringify(id) + "}) searches the whole output (" + Buffer.byteLength(text) + " B).";
-    assert.equal(replaced.slice(nl + 1), golden);
-    assert.equal(replaced.split("\n" + CCP + "ctx_search(").length, 2, "one call line, no second more line: " + replaced);
+    const golden = "Cut, " + Buffer.byteLength(text) + " B. Call " + CCP + "ctx_search({queries:[" + JSON.stringify(intent) + "], source:" + JSON.stringify(id) + "}) ([\"\"] in order)";
+    // D-CC-POINTER-2 (#1358): the claude-code line then names the MCP-free search.mjs call; it sits outside the
+    // selection budget, so the body is the same as before and the bound grows by the twin only.
+    const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), SEARCH_WRAPPER_FILE), id, intent, realpathSync.native(repo));
+    assert.equal(replaced.slice(nl + 1), golden + twin);
+    assert.equal(replaced.split("\nCut, ").length, 2, "one call line, no second more line: " + replaced);
     for (const r of lintPromptText(golden)) assert.ok(r.ok, r.rule + " " + JSON.stringify(r.matches));
-    const bound = REPLACE_RETURN_BYTES + Buffer.byteLength("\n" + moreLine(intent, src[0].label));
+    const bound = REPLACE_RETURN_BYTES + Buffer.byteLength("\n" + moreLine(intent, src[0].label)) + Buffer.byteLength(twin);
     assert.ok(Buffer.byteLength(replaced) <= bound, Buffer.byteLength(replaced) + " > " + bound);
+  });
+
+  // #1454 (ADR-0027 line 83 "something is cut | I can see why, and the agent knows how to get the rest"): a 6128 B
+  // Bash output read as the one line END6000 plus the call line, so the model took END6000 for the whole output.
+  // D-1454-CUT-CUE-1: the handle line opens with a cut cue that names the full size, and the stub is no larger than
+  // the D-1439-ORDERED-HANDLE-1 form (savings stay the same or grow).
+  test("[#1454] D-1454-CUT-CUE-1: a cut Bash output says it is cut, with the full size, at no extra stub bytes", async () => {
+    const lines = Array.from({ length: 127 }, () => "x".repeat(47)).join("\n") + "\nEND6000\n";
+    const text = lines + "y".repeat(6128 - Buffer.byteLength(lines));
+    assert.equal(Buffer.byteLength(text), 6128);
+    const p = mainBashPost(text, "Print test output");
+    const replaced = replacedText(parsed(await handleHook("claude-code", p, env)).updatedToolOutput);
+    const src = query("SELECT id, label FROM sources WHERE session_id = ?", p.session_id);
+    assert.equal(src.length, 1, "the output is stored");
+    const id = "s" + Number(src[0].id).toString(36);
+    const intent = p.tool_input.description;
+    const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), SEARCH_WRAPPER_FILE), id, intent, realpathSync.native(repo));
+    const nl = replaced.lastIndexOf("\n");
+    const line = replaced.slice(nl + 1);
+    assert.ok(line.endsWith(twin), "the twin closes the line: " + line);
+    const handle = line.slice(0, line.length - twin.length);
+    const call = handle.indexOf(CCP + "ctx_search(");
+    assert.ok(call >= 0, "the line names the call: " + handle);
+    const cue = handle.slice(0, call);
+    assert.ok(cue.startsWith("Cut"), "the line opens with a cut cue, before the call: " + JSON.stringify(handle));
+    assert.ok(cue.includes(String(Buffer.byteLength(text)) + " B"), "the cue names the full size: " + JSON.stringify(handle));
+    assert.ok(handle.endsWith(' ([""] in order)'), "the ordered read stays named: " + handle);
+    // The D-1439-ORDERED-HANDLE-1 line, written out: the stub with the cue is not larger than with that line.
+    const before = CCP + "ctx_search({queries:[" + JSON.stringify(intent) + "], source:" + JSON.stringify(id) + "}) (6128 B); queries:[\"\"] is in order.";
+    // D-1474-CALL-VERB-1 (#1474): "Call" and the bracketed note keep the line at or under the D-1454 length; it counts inside the
+    // selection budget (D-CR3-HANDLE-1), so the stub stays inside the same bound.
+    assert.ok(Buffer.byteLength(handle) <= Buffer.byteLength(before), Buffer.byteLength(handle) + " > " + Buffer.byteLength(before) + ": " + handle);
+    const { moreLine } = await import("../src/core/index/select.ts");
+    const bound = REPLACE_RETURN_BYTES + Buffer.byteLength("\n" + moreLine(intent, src[0].label)) + Buffer.byteLength(twin);
+    assert.ok(Buffer.byteLength(replaced) <= bound, "stub bytes do not grow: " + Buffer.byteLength(replaced) + " > " + bound);
+    // The unit: the same cue, at no more bytes, with and without the host prefix.
+    for (const pre of ["", CCP]) {
+      const u = REPLACE_HANDLE_LINE("q", "s1", 6128, pre);
+      assert.ok(u.startsWith("Cut") && u.slice(0, u.indexOf(pre + "ctx_search(")).includes("6128 B"), u);
+      assert.ok(Buffer.byteLength(u) <= Buffer.byteLength(pre + 'ctx_search({queries:["q"], source:"s1"}) (6128 B); queries:[""] is in order.'), u);
+    }
+  });
+
+  // #1474 (ADR-0027 FR2, line 83): small local models on pi did not act on "Cut, N B: ctx_search(...); queries:[""] in order":
+  // no verb, and a fragment after the call. D-1474-CALL-VERB-1: the cue is its own sentence, "Call" names the act,
+  // the ordered read is a bracketed note, and the line is not longer than the D-1454-CUT-CUE-1 line.
+  test("[#1474] D-1474-CALL-VERB-1: the handle line is a cut cue, then Call and the exact call, then the ordered-read note", () => {
+    for (const pre of ["", CCP]) {
+      for (const asked of ["", "2201 quantity wx"]) {
+        const u = REPLACE_HANDLE_LINE("cat inventory.csv", "s1", 10486, pre, asked);
+        const call = pre + "ctx_search({queries:[" + (asked === "" ? '"cat inventory.csv"' : '"cat inventory.csv","2201 quantity wx"') + '], source:"s1"})';
+        assert.equal(u, "Cut, 10486 B. Call " + call + ' ([""] in order)');
+        const old = "Cut, 10486 B: " + call + '; queries:[""] in order';
+        assert.ok(Buffer.byteLength(u) <= Buffer.byteLength(old), Buffer.byteLength(u) + " > " + Buffer.byteLength(old));
+      }
+    }
+  });
+
+  // #1480 (wowbbs, pi on win32, ADR-0027 FR2 and line 83): a whole-file read over the trigger came back as
+  // Cut, 4097 B. Call ctx_search({queries:["C:\\Users\\...\\edge-4097.txt"], source:"s1"}) ([""] in order)
+  // The path query doubles every backslash and finds nothing the ordered read does not; the ordered read is only a note.
+  // A whole Read is stored whole, and the one call to name is the ordered read: queries:[""] gives the file back in order.
+  // The stub stays the size it is today (main 46924fac, fresh project, no prompt), within 4 B. A bounded Read passes whole.
+  test("[#1480] a whole pi Read with a Windows path: one readable read-back call, stored whole, same stub size", async () => {
+    // A fresh home and project: source ids s1, s2, s3, and dbFile() keeps reading the one project of this describe.
+    const home = mkdtempSync(join(tmpdir(), "cm-1480-"));
+    const cwd = join(home, "repo");
+    mkdirSync(cwd);
+    execFileSync("git", ["init", "-q", cwd]);
+    const own = { HOME: home, USERPROFILE: home, PATH: process.env.PATH };
+    process.env.HOME = home; process.env.USERPROFILE = home; // resolveConfigDir reads the process env (D-M1-T3-5)
+    try {
+      const path = "C:\\Users\\wowbbs\\Desktop\\cm-repro-1480\\edge-4097.txt";
+      const file = Array.from({ length: 400 }, (_, k) => "row " + (k + 1) + " edge payload alpha beta gamma " + "x".repeat(20)).join("\n");
+      // Stub bytes on main 46924fac for these reads (the D-1474-CALL-VERB-1 line with the path query).
+      for (const [n, id, today] of [[4097, "s1", 176], [4835, "s2", 160], [20000, "s3", 179]]) {
+        const text = file.slice(0, n);
+        assert.equal(Buffer.byteLength(text), n);
+        const raw = { type: "tool_result", sessionId: "s-1480-" + n, cwd, toolName: "read", toolCallId: "c" + n, input: { path }, content: text, isError: false };
+        const out = await handleHook("pi", raw, own);
+        assert.equal(out.exitCode, 0);
+        const stub = out.stdout;
+        assert.ok(stub !== "" && Buffer.byteLength(stub) < n, n + ": the whole read is replaced: " + stub);
+        const line = stub.slice(stub.lastIndexOf("\n") + 1);
+        // D-1526-READ-LINES-1 (#1526): the cut cue opens the line, and its end names the file's line count.
+        assert.ok(line.startsWith("Cut, stored whole. Call ") && line.endsWith(" (all " + text.split("\n").length + " lines)"), n + ": the cut cue, and the line count of the file: " + line);
+        assert.ok(line.includes("stored whole"), n + ": the line says the file is stored whole: " + line);
+        assert.ok(line.includes('Call ctx_search({queries:[""], source:' + JSON.stringify(id) + "})"), n + ": the one call is the ordered read: " + line);
+        assert.equal(stub.split("ctx_search(").length, 2, n + ": one call in the stub: " + stub);
+        assert.equal(stub.includes("\\\\"), false, n + ": no doubled backslashes: " + stub);
+        assert.ok(Buffer.byteLength(stub) <= today + 4, n + ": stub bytes stay: " + Buffer.byteLength(stub) + " > " + today + " + 4: " + stub);
+      }
+      // Prompt words the file holds (D-HA-GEMINI-HINT-1) take the query; the ordered read stays named in brackets.
+      // D-1526-READ-LINES-1 (#1526): the line count takes the place of the byte count and "in order".
+      assert.equal(REPLACE_READ_LINE("s1", 71, "", "edge"), 'Cut, stored whole. Call ctx_search({queries:["edge"], source:"s1"}) ([""]: all 71 lines)');
+      assert.equal(REPLACE_READ_LINE("s1", 71), 'Cut, stored whole. Call ctx_search({queries:[""], source:"s1"}) (all 71 lines)');
+      assert.equal(REPLACE_READ_LINE("s1", 1), 'Cut, stored whole. Call ctx_search({queries:[""], source:"s1"}) (all 1 line)');
+      // D-R41-READ-OFFSET-1: a bounded pi Read is the user's own window and passes whole.
+      for (const input of [{ path, offset: 1, limit: 400 }, { path, offset: 120 }, { path, limit: 400 }]) {
+        const raw = { type: "tool_result", sessionId: "s-1480-r", cwd, toolName: "read", toolCallId: "cr", input, content: file, isError: false };
+        assert.deepEqual(await handleHook("pi", raw, own), { stdout: "", exitCode: 0 }, JSON.stringify(input));
+      }
+    } finally {
+      process.env.HOME = root; process.env.USERPROFILE = root;
+      rmTemp(home);
+    }
+  });
+
+  // #1526 (Claude Code, 2.2.20): a whole Read of an ~11 KB, ~200-line instruction file came back as lines 75-77 and
+  // "Cut, 11292 B, stored whole. Call ctx_search(...)", with no line count. The model took the fragment for the whole file
+  // and skipped steps. ADR-0027 D2: a whole Read stub names the file's line count, so the agent knows the shown lines are
+  // part of it and reads the rest. The data stays whole (the ordered read gives all 200 lines back), and the saving stays:
+  // the stub is no bigger than it is today (main 5d3c185a, fresh project, Claude Code prefix, text before the search.mjs
+  // twin): 153 B with no prompt, 141 B with a prompt.
+  test("[#1526] a whole Claude Code Read of a 200-line markdown file: the stub names its 200 lines, stays stored whole, no more bytes than today", async () => {
+    const home = mkdtempSync(join(tmpdir(), "cm-1526-"));
+    const cwd = join(home, "repo");
+    mkdirSync(cwd);
+    execFileSync("git", ["init", "-q", cwd]);
+    const own = { HOME: home, USERPROFILE: home, CLAUDE_PROJECT_DIR: cwd, PATH: process.env.PATH };
+    process.env.HOME = home; process.env.USERPROFILE = home; // resolveConfigDir reads the process env (D-M1-T3-5)
+    try {
+      const lines = Array.from({ length: 200 }, (_, k) => (k % 20 === 0 ? `## Step ${k / 20 + 1}: setup instructions` : `- step ${k + 1}: run the build, check the output, then write the note.`));
+      const text = lines.join("\n");
+      assert.equal(Buffer.byteLength(text), 12738);
+      const filePath = "/home/u/proj/INSTRUCTIONS.md";
+      for (const [sid, prompt, today] of [["s-1526-a", "", 153], ["s-1526-b", "follow the setup instructions step by step", 141]]) {
+        const base = { session_id: sid, transcript_path: join(home, "t.jsonl"), cwd, permission_mode: "default" };
+        if (prompt !== "") await handleHook("claude-code", { ...base, hook_event_name: "UserPromptSubmit", prompt }, own);
+        const file = { filePath, content: text, numLines: 200, startLine: 1, totalLines: 200 };
+        const p = { ...base, hook_event_name: "PostToolUse", tool_name: "Read", tool_use_id: "toolu_" + sid, tool_input: { file_path: filePath }, tool_response: { type: "text", file } };
+        const out = parsed(await handleHook("claude-code", p, own));
+        const f = out.updatedToolOutput.file;
+        const shown = f.content.split("\n");
+        for (let i = 0; i < shown.length - 1; i++) assert.equal(shown[i], lines[f.startLine - 1 + i], `${sid}: line ${f.startLine + i} is that file line`);
+        const stub = f.content.split(" Or run: ")[0];
+        assert.ok(stub.includes("200 lines"), `${sid}: the stub names the file's line count: ${stub}`);
+        assert.ok(stub.includes(CCP + 'ctx_search({queries:[') && stub.includes("stored whole"), `${sid}: the file is stored whole and the read-back call is named: ${stub}`);
+        assert.ok(Buffer.byteLength(stub) <= today, `${sid}: the saving stays: ${Buffer.byteLength(stub)} B > ${today} B today: ${stub}`);
+      }
+    } finally {
+      process.env.HOME = root; process.env.USERPROFILE = root;
+      rmTemp(home);
+    }
   });
 
   test("D-CR3-HANDLE-1: a subagent replacement carries the same handle line", async () => {
@@ -804,7 +1453,24 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     assert.equal(src.length, 1);
     const last = replaced.slice(replaced.lastIndexOf("\n") + 1);
     assert.ok(last.includes(", source:" + JSON.stringify("s" + Number(src[0].id).toString(36)) + "})"), last);
-    assert.ok(last.endsWith("(" + Buffer.byteLength(text) + " B)."), last);
+    // D-1480-STUB-READ-1 (#1480): a whole Read names the ordered read as its one call.
+    // D-1526-READ-LINES-1 (#1526): the line names the output's line count.
+    assert.ok(last.startsWith("Cut, stored whole. Call ") && last.includes('ctx_search({queries:[""], source:') && last.includes("}) (all " + (text.split("\n").length - 1) + " lines)"), last);
+  });
+
+  // D-CC-POINTER-7 (#1342, #1358): the twin names the project dir in its native form (resolve.ts realpathSync.native:
+  // the long Windows name, the on-disk letter case). A CLAUDE_PROJECT_DIR alias (8.3 short name on windows-latest,
+  // other letter case here) gives the same line. Expected values use .native too: realpathSync keeps the alias (CI 43100308997).
+  test("D-CC-POINTER-7: a project dir alias: the search.mjs twin names the native project dir", async (t) => {
+    const flip = join(dirname(repo), "REPO");
+    if (!existsSync(flip) || realpathSync.native(flip) === flip) return t.skip("no case alias on this filesystem");
+    const p = { ...mainBashPost(bigText(40000)), cwd: flip };
+    const out = parsed(await handleHook("claude-code", p, { ...env, CLAUDE_PROJECT_DIR: flip }));
+    const replaced = replacedText(out.updatedToolOutput);
+    const src = query("SELECT id FROM sources WHERE session_id = ?", p.session_id);
+    const id = "s" + Number(src[0].id).toString(36);
+    const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), SEARCH_WRAPPER_FILE), id, p.tool_input.description, realpathSync.native(flip));
+    assert.ok(replaced.endsWith(twin), replaced.slice(replaced.lastIndexOf("\n") + 1));
   });
 
   // D-CR3-HANDLE-2: above SYNC_INDEX_MAX_BYTES the source row id is reserved before the detached write, so the
@@ -821,9 +1487,10 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const nl = replaced.lastIndexOf("\n");
     assert.ok(nl > 0, "a body, then the handle line");
     const intent = p.tool_input.description;
-    assert.equal(replaced.slice(nl + 1), CCP + "ctx_search({queries:[" + JSON.stringify(intent) + "], source:" + JSON.stringify(id) + "}) searches the whole output (" + Buffer.byteLength(text) + " B).");
+    const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), SEARCH_WRAPPER_FILE), id, intent, realpathSync.native(repo));
+    assert.equal(replaced.slice(nl + 1), "Cut, " + Buffer.byteLength(text) + " B. Call " + CCP + "ctx_search({queries:[" + JSON.stringify(intent) + "], source:" + JSON.stringify(id) + "}) ([\"\"] in order)" + twin);
     assert.ok(Buffer.byteLength(replaced.slice(0, nl)) > 0 && replaced.slice(0, nl).includes("needle target"), "the selection budget is not 0");
-    const bound = REPLACE_RETURN_BYTES + Buffer.byteLength("\n" + moreLine(intent, src[0].label));
+    const bound = REPLACE_RETURN_BYTES + Buffer.byteLength("\n" + moreLine(intent, src[0].label)) + Buffer.byteLength(twin);
     assert.ok(Buffer.byteLength(replaced) <= bound, Buffer.byteLength(replaced) + " > " + bound);
     const chunks = await waitRows("SELECT ord FROM chunks WHERE source_id = ?", [src[0].id], 1);
     assert.ok(chunks.length > 0, "the detached write stores the chunks under the reserved id");
@@ -845,7 +1512,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const replaced = replacedText(parsed(await handleHook("claude-code", post, env)).updatedToolOutput);
     assert.ok(replaced.includes('"amount":1234,"priority":true'), replaced);
     assert.ok(replaced.split("\n")[0].includes("{id,region,amount,priority,items,note}"), replaced);
-    const nl = replaced.lastIndexOf("\n" + CCP + "ctx_search(");
+    const nl = replaced.lastIndexOf("\nCut, ");
     assert.ok(Buffer.byteLength(replaced.slice(0, nl)) <= 256, "digest within SHAPE_RETURN_BYTES");
   });
 
@@ -863,7 +1530,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const out = parsed(await handleHook("claude-code", mainBashPost(bigText(40000), "needle target"), env));
     const replaced = replacedText(out.updatedToolOutput);
     assert.ok(!replaced.startsWith("\n"), JSON.stringify(replaced.slice(0, 40)));
-    assert.equal(replaced.split("\n" + CCP + "ctx_search(").length, 2, "body, newline, one handle line");
+    assert.equal(replaced.split("\nCut, ").length, 2, "body, newline, one handle line");
   });
 
   test("D-R4-BUDGET-1: replaceBudget is 0 when the handle line is longer than the more line plus REPLACE_RETURN_BYTES", async () => {
@@ -875,6 +1542,15 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
 });
 
 // serial: sets process.env.HOME in before(); process.env is shared by every test in the file
+// A compaction happens in a long session: fill the journal so BM25 IDF is that of a real session (recall tests).
+const FILLER = [
+  "rename the config loader", "update the changelog for the release", "bump the version in package.json",
+  "add a retry to the http client", "write docs for the cli flags", "move the date helpers to utils",
+  "check the coverage report", "split the large router file", "tidy the readme headings",
+  "add a test for the date parser", "remove the unused logger import", "sort the imports in main",
+];
+const ASK_ERROR = "why did the zebraquux migration fail with ETIMEDOUT";
+
 describe("PRD-v2 section 10: compaction delivery, recall and decision rows (GP6)", () => {
   // Unit tests for the M4 branches of src/core/hooks/dispatch.ts: compactSummary "none" delivery through
   // renderState (impl/09 §4.3 step 1.2-1.3, §4.4 step 2.4; DECISIONS-r6 D6) and the ADR-0009 §8.2 decision
@@ -955,7 +1631,7 @@ describe("PRD-v2 section 10: compaction delivery, recall and decision rows (GP6)
 
   // ---------- compactSummary "none" (DECISIONS-r6 D6) ----------
 
-  test("[M4] SessionStart(compact) on codex (none): the renderState block, once per session (A23)", async () => {
+  test("[M4] SessionStart(compact) on codex (none): the renderState block, once per compaction (A23, #1396)", async () => {
     const s = sid();
     await handleHook("codex", payload(s, { hook_event_name: "UserPromptSubmit", prompt: "fix the flaky login test" }), env);
     await waitRows("SELECT seq FROM events WHERE session_id = ?", [s], 1);
@@ -966,6 +1642,24 @@ describe("PRD-v2 section 10: compaction delivery, recall and decision rows (GP6)
     assert.ok(text.includes('session="' + s + '"'), text);
     const again = await handleHook("codex", payload(s, { hook_event_name: "SessionStart", source: "compact" }), env);
     assert.equal(again.stdout, "");
+  });
+
+  test("#1396 SessionStart(compact) on claude-code: one state block per compaction in one session, a repeat of the same compaction stays silent", async () => {
+    const s = sid();
+    const compact = () => handleHook("claude-code", payload(s, { hook_event_name: "SessionStart", source: "compact" }), env);
+    await handleHook("claude-code", payload(s, { hook_event_name: "UserPromptSubmit", prompt: "fix the flaky login test" }), env);
+    await waitRows("SELECT seq FROM events WHERE session_id = ?", [s], 1);
+    const first = context(await compact());
+    assert.ok(first !== null && isStateBlock(first), String(first));
+    assert.ok(first.includes("fix the flaky login test"), first);
+    assert.equal((await compact()).stdout, "", "a repeat of the same compaction stays silent");
+    await handleHook("claude-code", payload(s, { hook_event_name: "UserPromptSubmit", prompt: "now ship the billing export" }), env);
+    await waitRows("SELECT seq FROM events WHERE session_id = ?", [s], 2);
+    const second = context(await compact());
+    assert.ok(second !== null && isStateBlock(second), "the second compaction gets its own state block: " + String(second));
+    assert.ok(second.includes("now ship the billing export"), second);
+    assert.ok(second.includes('session="' + s + '"'), second);
+    assert.notEqual(second, first);
   });
 
   test("[M4] SessionStart(compact) on codex with an empty journal: the empty state block, never a throw", async () => {
@@ -993,6 +1687,22 @@ describe("PRD-v2 section 10: compaction delivery, recall and decision rows (GP6)
     assert.equal(next.stdout, "");
   });
 
+  // #1583 (D-1583-COPILOT-PRECOMPACT-1): copilot-cli preCompact sets the pending flag; the next prompt gets the block once.
+  test("[#1583] copilot-cli preCompact then userPromptSubmitted delivers the state block once", async () => {
+    const s = sid();
+    const cp = (fields) => ({ sessionId: s, cwd: repo, timestamp: 1760000000000, ...fields });
+    const ctxOf = (out) => (out.stdout === "" ? null : JSON.parse(out.stdout).additionalContext);
+    await handleHook("copilot-cli", cp({ prompt: "rename the config loader" }), env);
+    await waitRows("SELECT seq FROM events WHERE session_id = ?", [s], 1);
+    await handleHook("copilot-cli", cp({ transcriptPath: join(repo, "t.jsonl"), trigger: "auto", customInstructions: "" }), env);
+    assert.equal(query("SELECT 1 FROM meta WHERE key = ?", "pending_compact:" + s).length, 1, "flag set");
+    const text = ctxOf(await handleHook("copilot-cli", cp({ prompt: "go on" }), env));
+    assert.ok(text !== null && isStateBlock(text), String(text));
+    assert.ok(text.includes("rename the config loader"), text);
+    assert.equal(query("SELECT 1 FROM meta WHERE key = ?", "pending_compact:" + s).length, 0, "flag taken");
+    assert.equal((await handleHook("copilot-cli", cp({ prompt: "and again" }), env)).stdout, "");
+  });
+
   test("[M4] GP6/no-resume-hint-mid-session: a prompt with no compact signal is allow", async () => {
     const s = sid();
     assert.deepEqual(await handleHook("claude-code", payload(s, { hook_event_name: "UserPromptSubmit", prompt: "hi" }), env), { stdout: "", exitCode: 0 });
@@ -1000,14 +1710,6 @@ describe("PRD-v2 section 10: compaction delivery, recall and decision rows (GP6)
   });
 
   // ---------- turn-boundary recall (DECISIONS-r11 B) ----------
-
-  // A compaction happens in a long session: fill the journal so BM25 IDF is that of a real session.
-  const FILLER = [
-    "rename the config loader", "update the changelog for the release", "bump the version in package.json",
-    "add a retry to the http client", "write docs for the cli flags", "move the date helpers to utils",
-    "check the coverage report", "split the large router file", "tidy the readme headings",
-    "add a test for the date parser", "remove the unused logger import", "sort the imports in main",
-  ];
 
   async function longSession(agent, s, promptEvent) {
     for (const p of [...FILLER, ...FILLER]) await handleHook(agent, payload(s, { hook_event_name: promptEvent, prompt: p }), env);
@@ -1017,8 +1719,6 @@ describe("PRD-v2 section 10: compaction delivery, recall and decision rows (GP6)
     }), env);
     await waitRows("SELECT seq FROM events WHERE session_id = ?", [s], 2 * FILLER.length + 1);
   }
-
-  const ASK_ERROR = "why did the zebraquux migration fail with ETIMEDOUT";
 
   test("[M7] recall/no-compaction-zero-bytes: a prompt naming an earlier error adds nothing before a compaction", async () => {
     const s = sid();
@@ -1045,6 +1745,118 @@ describe("PRD-v2 section 10: compaction delivery, recall and decision rows (GP6)
     // below threshold: an unrelated prompt adds nothing
     const off = await handleHook("claude-code", payload(s, { hook_event_name: "UserPromptSubmit", prompt: "what is the weather" }), env);
     assert.deepEqual(off, { stdout: "", exitCode: 0 });
+  });
+
+  // #1394: recall pushes state the compaction took away (DECISIONS-r11 B). A row written after the latest
+  // SessionStart(compact) is still in the model's live context, so recall never sends it again; a row from
+  // before the boundary still comes back.
+  test("[M7] recall/compaction-boundary (#1394): rows after the latest compaction stay out, rows before it come back", async () => {
+    const s = sid();
+    await longSession("claude-code", s, "UserPromptSubmit");
+    await handleHook("claude-code", payload(s, { hook_event_name: "SessionStart", source: "compact" }), env);
+    await handleHook("claude-code", payload(s, {
+      hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command: "npm run bundle:quokkafrob" },
+      tool_response: { stdout: "", stderr: "quokkafrob bundle failed: EACCES writing dist/quokkafrob.js", is_error: true },
+    }), env);
+    await waitRows("SELECT seq FROM events WHERE session_id = ? AND kind = 'toolerr'", [s], 2);
+    const post = query("SELECT seq FROM events WHERE session_id = ? AND kind = 'toolerr' ORDER BY seq DESC", s)[0];
+    // a host-made prompt (task-notification) that names the post-compaction row
+    const late = context(await handleHook("claude-code", payload(s, {
+      hook_event_name: "UserPromptSubmit", prompt: "<task-notification>why did the quokkafrob bundle fail with EACCES</task-notification>",
+    }), env));
+    assert.ok(late === null || !late.includes("#" + post.seq + " "), "post-compaction row recalled: " + String(late));
+    assert.ok(late === null || !late.includes("quokkafrob bundle failed"), String(late));
+    // the pre-compaction row is still recalled
+    const pre = query("SELECT seq FROM events WHERE session_id = ? AND kind = 'toolerr' ORDER BY seq ASC", s)[0];
+    const text = context(await handleHook("claude-code", payload(s, { hook_event_name: "UserPromptSubmit", prompt: ASK_ERROR }), env));
+    assert.ok(text !== null && text.includes("#" + pre.seq + " toolerr Bash: "), String(text));
+  });
+
+  test("[M7] recall/compaction-boundary units (#1394): line units of an output after the latest compaction stay out", async () => {
+    const s = sid();
+    await longSession("claude-code", s, "UserPromptSubmit");
+    await handleHook("claude-code", payload(s, { hook_event_name: "SessionStart", source: "compact" }), env);
+    const PLANTED = "walrusbeam deploy rolled back after 41 health check failures on canary-3";
+    const lines = [];
+    for (let i = 0, n = 0; n < SYNC_INDEX_MAX_BYTES - 2000; i++) {
+      const l = i === 50 ? PLANTED : "step " + i + " of the release pipeline finished in " + (i % 17) + " s on runner " + (i % 5);
+      lines.push(l);
+      n += Buffer.byteLength(l, "utf8") + 1;
+    }
+    await handleHook("claude-code", payload(s, {
+      hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command: "cat deploy.log", description: "deploy log" },
+      tool_use_id: "toolu_1394", tool_response: { stdout: lines.join("\n"), stderr: "", interrupted: false, isImage: false },
+    }), env);
+    await waitRows("SELECT 1 FROM line_units WHERE session_id = ?", [s], lines.length);
+    const text = context(await handleHook("claude-code", payload(s, { hook_event_name: "UserPromptSubmit", prompt: "why did the walrusbeam deploy roll back on canary-3" }), env));
+    assert.ok(text === null || !text.includes(PLANTED), "post-compaction line unit recalled: " + String(text));
+  });
+
+  // #1532 (@BBQ4ever, Claude Code 2.1.347): Claude Code sends a host message through UserPromptSubmit with the same keys
+  // as a typed prompt: a background Bash or Agent end as a whole <task-notification> envelope (live payloads below), a
+  // subagent result as a whole <agent-message> envelope. ADR-0009 §1: `prompt` rows are user prompts. The envelope is
+  // never a journal row (so never `now:` or `asked`); it is kept whole as a session source named by its tag, found by
+  // ctx_search (D-1532-HOST-MESSAGE-1). A typed prompt that quotes a tag stays a prompt.
+  const BG_BASH_1532 = "<task-notification>\n<task-id>b40pkcwnw</task-id>\n<tool-use-id>toolu_1</tool-use-id>\n"
+    + "<output-file>/tmp/claude-501/-repo/59de8f1c-a7e6-46d9-9498-ff5b0fb941d0/tasks/b40pkcwnw.output</output-file>\n"
+    + "<status>completed</status>\n<summary>Background command \"bg job\" completed (exit code 0)</summary>\n</task-notification>";
+  const BG_AGENT_1532 = "<task-notification>\n<task-id>a12590b56e13434e1</task-id>\n<tool-use-id>toolu_2</tool-use-id>\n"
+    + "<output-file>/tmp/claude-501/-repo/f4ff9807-ea3d-4498-a2a4-b0d5e5f8e9c8/tasks/a12590b56e13434e1.output</output-file>\n"
+    + "<status>completed</status>\n<summary>Agent \"bg agent\" finished</summary>\n"
+    + "<note>A task-notification fires each time this agent stops with no live background children of its own. The user can send it another message and resume it, so the same task-id may notify more than once.</note>\n"
+    + "<result>started</result>\n<usage><subagent_tokens>15</subagent_tokens><tool_uses>2</tool_uses><duration_ms>750</duration_ms></usage>\n</task-notification>";
+  const AGENT_MSG_1532 = "<agent-message from=\"a1\">\nsubagent result: done\n</agent-message>";
+  const ups1532 = (s, prompt, id) => payload(s, { transcript_path: join(root, s + ".jsonl"), prompt_id: id, permission_mode: "default", hook_event_name: "UserPromptSubmit", prompt });
+
+  test("#1532 claude-code: a task-notification or agent-message envelope is kept whole, never now: or asked in the state block", async () => {
+    const s = sid();
+    await handleHook("claude-code", payload(s, { transcript_path: join(root, s + ".jsonl"), hook_event_name: "SessionStart", source: "startup" }), env);
+    await handleHook("claude-code", ups1532(s, "why does <task-notification> show up in my resume block", "p-1"), env);
+    await handleHook("claude-code", ups1532(s, "please run two background jobs", "p-2"), env);
+    for (const [i, e] of [BG_BASH_1532, BG_AGENT_1532, AGENT_MSG_1532].entries()) await handleHook("claude-code", ups1532(s, e, "n-" + i), env);
+    const srcs = await waitRows("SELECT id, label FROM sources WHERE session_id = ? ORDER BY id", [s], 3);
+    const rows = await waitRows("SELECT seq, kind, body FROM events WHERE session_id = ? ORDER BY seq", [s], 2);
+    const text = context(await handleHook("claude-code", payload(s, { hook_event_name: "SessionStart", source: "compact" }), env));
+    assert.ok(text !== null && isStateBlock(text), String(text));
+    const asks = text.split("\n").filter((l) => l.startsWith("now: ") || l.startsWith("asked #"));
+    assert.equal(asks.length, 2, text);
+    assert.equal(asks[0], "now: please run two background jobs", text);
+    assert.ok(asks[1].endsWith(": why does <task-notification> show up in my resume block"), text);
+    // no journal row of any kind holds an envelope, so no prompt row does; ctx_resume({}) shows none of them
+    assert.deepEqual(rows.map((r) => r.kind), ["prompt", "prompt"], JSON.stringify(rows));
+    assert.ok(rows.every((r) => !r.body.startsWith("<task-notification>") && !r.body.startsWith("<agent-message")), JSON.stringify(rows));
+    const ctx = { project: resolveProject("claude-code", { env, argv: [], cwd: repo }), sessionId: s, turn: 1, signal: new AbortController().signal };
+    const block = await ctxResume.handler({}, ctx);
+    const blockAsks = block.text.split("\n").filter((l) => l.startsWith("now: ") || l.startsWith("asked #"));
+    assert.deepEqual(blockAsks, [asks[0], asks[1]], block.text);
+    // kept whole: each envelope is one session source named by its tag, its chunks in order give it back byte for byte
+    assert.deepEqual(srcs.map((r) => r.label), ["task-notification", "task-notification", "agent-message"], JSON.stringify(srcs));
+    for (const [i, e] of [BG_BASH_1532, BG_AGENT_1532, AGENT_MSG_1532].entries()) {
+      const whole = query("SELECT body FROM chunks WHERE source_id = ? ORDER BY CAST(ord AS INTEGER)", srcs[i].id).map((c) => c.body).join("");
+      assert.equal(whole, e);
+    }
+    for (const word of ["b40pkcwnw", "a12590b56e13434e1", "subagent result: done"]) {
+      const hit = await ctxSearch.handler({ queries: [word], scope: "session" }, ctx);
+      assert.ok(!hit.isError && hit.text.includes(word), hit.text);
+    }
+  });
+
+  test("#1532 claude-code: an envelope after a compaction runs no recall and leaves the row for the user's own question", async () => {
+    const s = sid();
+    await longSession("claude-code", s, "UserPromptSubmit");
+    const note = (id) => "<task-notification>\n<task-id>" + id + "</task-id>\n<tool-use-id>toolu_" + id + "</tool-use-id>\n<status>failed</status>\n"
+      + "<summary>Background command \"npm run migrate:zebraquux\" failed: zebraquux migration ETIMEDOUT db-replica-7 (exit code 1)</summary>\n</task-notification>";
+    await handleHook("claude-code", ups1532(s, note("b7zq0"), "n-0"), env); // before the compaction
+    await waitRows("SELECT id FROM sources WHERE session_id = ? AND label = 'task-notification'", [s], 1);
+    await handleHook("claude-code", payload(s, { hook_event_name: "SessionStart", source: "compact" }), env);
+    const err = query("SELECT seq FROM events WHERE session_id = ? AND kind = 'toolerr'", s)[0];
+    const out = await handleHook("claude-code", ups1532(s, note("b7zq1"), "n-1"), env);
+    assert.deepEqual(out, { stdout: "", exitCode: 0 });
+    const text = context(await handleHook("claude-code", ups1532(s, ASK_ERROR, "p-1"), env));
+    assert.ok(text !== null && text.includes("#" + err.seq + " toolerr Bash: "), String(text));
+    // the worktree's other sessions are recall candidates too, and one of them typed a prompt that quotes the tag: the
+    // check is on the envelopes themselves (their task ids and their <task-id> line)
+    assert.ok(!text.includes("b7zq0") && !text.includes("b7zq1") && !text.includes("<task-id>"), "an envelope recalled as if the user asked it: " + text);
   });
 
   // #1330 (Lcstyle, aron-intframe): the first prompt is 30 KB of the README; a later output holds README lines and
@@ -1077,6 +1889,91 @@ describe("PRD-v2 section 10: compaction delivery, recall and decision rows (GP6)
     assert.ok(text.includes(PLANTED), text);
   });
 
+  // #1504 (@Lcstyle): the hook ranked the line units before it knew how many bytes the journal rows left them; on a large
+  // store that ranking ran past the 5 s hook limit and the host dropped the rows too. The rows come first: when they leave
+  // less than the shortest unit line of this session (the shortest label + 12 B), the hook sends them without ranking.
+  // Seam: this project's line_units index is broken, so any unit ranking fails.
+  test("#1504 recall/rows-first: rows that leave no room for a unit line go out without the unit ranking", async () => {
+    // Its own home, so this project's store (and its broken index) never shows in the suite's projects folder.
+    const home2 = join(root, "home1504");
+    const repo2 = join(home2, "repo");
+    mkdirSync(repo2, { recursive: true });
+    execFileSync("git", ["init", "-q", repo2]);
+    const env2 = { ...env, HOME: home2, USERPROFILE: home2, CLAUDE_PROJECT_DIR: repo2 };
+    const was = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+    process.env.HOME = home2; process.env.USERPROFILE = home2; // resolveConfigDir reads the process env (D-M1-T3-5)
+    try {
+      const s = sid();
+      const at = (fields) => ({ session_id: s, cwd: repo2, ...fields });
+      const dbOfSession = () => {
+        const projects = join(home2, ".context-mode", "projects");
+        if (!existsSync(projects)) return null;
+        for (const k of readdirSync(projects)) {
+          const f = join(projects, k, "context.db");
+          if (!existsSync(f)) continue;
+          const d = new DatabaseSync(f, { readOnly: true });
+          try { if (d.prepare("SELECT 1 FROM events WHERE session_id = ? LIMIT 1").get(s) !== undefined) return f; } finally { d.close(); }
+        }
+        return null;
+      };
+      const ask = (f, sql, ...args) => {
+        const d = new DatabaseSync(f, { readOnly: true });
+        try { return d.prepare(sql).all(...args).map((r) => ({ ...r })); } finally { d.close(); }
+      };
+      const waitFor = async (sql, args, n) => {
+        const end = Date.now() + 5000;
+        for (;;) {
+          const f = dbOfSession();
+          const rows = f === null ? [] : ask(f, sql, ...args);
+          if (rows.length >= n || Date.now() > end) return rows;
+          await new Promise((r) => setTimeout(r, 10));
+        }
+      };
+      for (const p of [...FILLER, ...FILLER]) await handleHook("claude-code", at({ hook_event_name: "UserPromptSubmit", prompt: p }), env2);
+      const lines = [];
+      for (let i = 0, n = 0; n < SYNC_INDEX_MAX_BYTES - 2000; i++) {
+        const l = "step " + i + " of the wombatx migration on db-replica-" + (i % 9) + " waited " + (i % 17) + " s";
+        lines.push(l);
+        n += Buffer.byteLength(l, "utf8") + 1;
+      }
+      await handleHook("claude-code", at({
+        hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command: "cat migrate.log", description: "migrate log" },
+        tool_use_id: "toolu_1504", tool_response: { stdout: lines.join("\n"), stderr: "", interrupted: false, isImage: false },
+      }), env2);
+      await waitFor("SELECT 1 FROM line_units WHERE session_id = ?", [s], lines.length);
+      // A probe error of the same shape gives the bytes a toolerr row adds around its text.
+      const fail = (command, stderr) => handleHook("claude-code", at({
+        hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command }, tool_response: { stdout: "", stderr, is_error: true },
+      }), env2);
+      const PROBE = "quoll probe " + "q".repeat(1500);
+      await fail("npm run quollprobe:abcd", PROBE);
+      const probe = (await waitFor("SELECT seq, kind, tool, key, path, body FROM events WHERE session_id = ? AND kind = 'toolerr'", [s], 1))[0];
+      assert.ok(probe !== undefined && probe.body.includes(PROBE), "the toolerr row keeps the whole stderr");
+      const around = Buffer.byteLength(recallLine(probe), "utf8") - Buffer.byteLength(PROBE, "utf8");
+      // The real error row leaves 6 B of the budget: block = open tag + "\n" + row line + "\n" + close tag.
+      const HEAD = "wombatx migration failed: ETIMEDOUT connecting to db-replica-7 ";
+      const lineBytes = RECALL_BUDGET_BYTES - 6 - Buffer.byteLength(RECALL_OPEN_TAG + "\n\n" + RECALL_CLOSE_TAG, "utf8");
+      await fail("npm run migrate:wombatx", HEAD + "z".repeat(lineBytes - around - Buffer.byteLength(HEAD, "utf8")));
+      const errs = await waitFor("SELECT seq FROM events WHERE session_id = ? AND kind = 'toolerr' ORDER BY seq", [s], 2);
+      assert.equal(errs.length, 2);
+      assert.equal(String(errs[0].seq).length, String(errs[1].seq).length, "probe and row have seqs of the same width");
+      await handleHook("claude-code", at({ hook_event_name: "SessionStart", source: "compact" }), env2);
+      const f = dbOfSession();
+      const labels = ask(f, "SELECT label FROM sources WHERE session_id = ? AND unit_lo IS NOT NULL", s).map((r) => Buffer.byteLength(r.label, "utf8"));
+      assert.ok(labels.length > 0, "the session has line units");
+      const w = new DatabaseSync(f, { defensive: false });
+      try { w.exec("DELETE FROM line_units_data WHERE id > 10"); } finally { w.close(); }
+      const text = context(await handleHook("claude-code", at({ hook_event_name: "UserPromptSubmit", prompt: "why did the wombatx migration fail with ETIMEDOUT" }), env2));
+      assert.ok(text !== null && text.startsWith(RECALL_OPEN_TAG + "\n") && text.endsWith("\n" + RECALL_CLOSE_TAG), "the recall rows were lost: " + String(text));
+      assert.ok(text.includes("#" + errs[1].seq + " toolerr Bash: ") && text.includes(HEAD), text.slice(0, 200));
+      assert.ok(!text.split("\n").some((l) => l.startsWith("@")), "no unit line");
+      const left = RECALL_BUDGET_BYTES - Buffer.byteLength(text, "utf8");
+      assert.ok(left >= 0 && left < Math.min(...labels) + 12, "bytes left " + left + ", shortest label " + Math.min(...labels));
+    } finally {
+      process.env.HOME = was.HOME; process.env.USERPROFILE = was.USERPROFILE;
+    }
+  });
+
   test("[M7] recall/pending-flag row (gemini): state block on the first BeforeAgent, recall on a later one", async () => {
     const s = sid();
     await longSession("gemini", s, "BeforeAgent");
@@ -1093,7 +1990,7 @@ describe("PRD-v2 section 10: compaction delivery, recall and decision rows (GP6)
       const out = r.encode(ev, { kind: "hint", text: "RECALL-PROBE", onceKey: "recall" });
       assert.equal(hasRecall(r), JSON.stringify(out).includes("RECALL-PROBE"), r.id);
     }
-    assert.deepEqual(ADAPTERS.filter((r) => !hasRecall(r)).map((r) => r.id), ["pi", "opencode"]); // D-R33-KIRO-RECALL-1
+    assert.deepEqual(ADAPTERS.filter((r) => !hasRecall(r)).map((r) => r.id), ["pi", "opencode", "omp"]); // D-R33-KIRO-RECALL-1; omp keeps the Pi compact path
   });
 
   // ---------- decision rows (ADR-0009 §8.2) ----------
@@ -1694,6 +2591,22 @@ describe("PRD-v2 section 10: hook entry argv and stdin handling (GP7)", () => {
     assert.equal(r.stdout, "");
   });
 
+  // #1589: a UTF-8 BOM before the JSON (PowerShell 5.1 pipes, some Windows hook runners) made JSON.parse throw, so the
+  // entry logged a stdin error and allowed: no deny, no journal row. D-1589-STDIN-BOM-1: one leading U+FEFF is not
+  // part of the payload; the call is decided as without it. Malformed JSON still allows (the test above).
+  test("[#1589] D-1589-STDIN-BOM-1: a payload with a UTF-8 BOM is decided as the same payload without one", () => {
+    const p = { session_id: "e-bom", cwd: repo, hook_event_name: "PreToolUse", tool_name: "WebFetch", tool_input: { url: "https://example.com/a" } };
+    const log = join(root, ".context-mode", "hook-errors.log");
+    const logged = () => (existsSync(log) ? readFileSync(log, "utf8") : "");
+    const plain = run(["--agent", "claude-code"], JSON.stringify(p));
+    const before = logged();
+    const bom = run(["--agent", "claude-code"], Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(JSON.stringify(p))]));
+    assert.equal(bom.status, 0, bom.stderr);
+    assert.equal(JSON.parse(plain.stdout).hookSpecificOutput.permissionDecision, "deny");
+    assert.equal(bom.stdout, plain.stdout, "the same deny");
+    assert.equal(logged(), before, "no stdin error logged");
+  });
+
   // D-M7-RR-1: curl is no longer denied on claude-code (run, then replace); WebFetch deny is kept.
   test("claude-code WebFetch PreToolUse: native deny on stdout, exit 0", () => {
     const p = { session_id: "e1", cwd: repo, hook_event_name: "PreToolUse", tool_name: "WebFetch", tool_input: { url: "https://example.com/a" } };
@@ -1764,6 +2677,611 @@ describe("PRD-v2 section 10: hook entry argv and stdin handling (GP7)", () => {
     } finally {
       h.close();
     }
+  });
+
+  // #1401 (impl/09 §3.2, A21, PRD P4): another process (a second session, a long PostToolUse index) holds the project
+  // context.db write lock. The hook must still answer and exit well inside the host timeout (claude-code kills it at
+  // HOOK_TIMEOUT_MS), and no write is lost: the journal row and the indexed output land once the lock is free.
+  function projectDb() {
+    const projects = join(root, ".context-mode", "projects");
+    return join(projects, readdirSync(projects)[0], "context.db");
+  }
+
+  // A second process takes BEGIN IMMEDIATE and keeps it until its stdin ends.
+  async function holdWriteLock(db) {
+    const code = "const{DatabaseSync}=require('node:sqlite');const h=new DatabaseSync(process.argv[1]);h.exec('BEGIN IMMEDIATE');" +
+      "process.stdout.write('locked\\n');process.stdin.resume();process.stdin.on('end',()=>{h.exec('COMMIT');h.close();});";
+    const child = spawn(process.execPath, ["-e", code, db], { stdio: ["pipe", "pipe", "inherit"] });
+    await new Promise((resolve, reject) => {
+      child.stdout.once("data", resolve);
+      child.once("exit", (c) => reject(new Error("lock holder exited " + c)));
+    });
+    return async () => {
+      const done = new Promise((r) => child.once("exit", r));
+      child.stdin.end();
+      await done;
+    };
+  }
+
+  function timedRun(input, dir = repo) {
+    const env = { PATH: process.env.PATH, HOME: root, USERPROFILE: root, CLAUDE_PROJECT_DIR: dir };
+    const t0 = Date.now();
+    const r = spawnSync(process.execPath, [ENTRY, "--agent", "claude-code"], { input, cwd: dir, env, encoding: "utf8", timeout: HOOK_TIMEOUT_MS * 3 });
+    return { ...r, ms: Date.now() - t0 };
+  }
+
+  // A reader waits DB_TIMEOUT_MS on a busy store, as the store's own readers do (schema.ts busy_timeout): the #1536
+  // kill test polls while a hook writes, and a WAL checkpoint can hold the read lock for a moment.
+  function readRows(sql, ...args) {
+    const h = new DatabaseSync(projectDb(), { readOnly: true, timeout: DB_TIMEOUT_MS });
+    try {
+      return h.prepare(sql).all(...args).map((x) => ({ ...x }));
+    } finally {
+      h.close();
+    }
+  }
+
+  test("#1401: UserPromptSubmit while another process holds the write lock exits fast and keeps the prompt row", async () => {
+    const warm = { session_id: "lk1", cwd: repo, hook_event_name: "UserPromptSubmit", prompt: "warm" };
+    assert.equal(timedRun(JSON.stringify(warm)).status, 0);
+    const release = await holdWriteLock(projectDb());
+    let r;
+    try {
+      r = timedRun(JSON.stringify({ ...warm, prompt: "written under the lock" }));
+    } finally {
+      await release();
+    }
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, "");
+    assert.ok(r.ms < HOOK_TIMEOUT_MS / 2, `hook took ${r.ms} ms under a held write lock (host kills it at ${HOOK_TIMEOUT_MS} ms); stderr: ${r.stderr}`);
+    // The lock is free: the next hook in the project runs, and the row written under the lock is in the journal.
+    assert.equal(timedRun(JSON.stringify({ ...warm, prompt: "after the lock" })).status, 0);
+    const bodies = readRows("SELECT body FROM events WHERE session_id = ? AND kind = 'prompt' ORDER BY seq", "lk1").map((x) => x.body);
+    assert.deepEqual(bodies, ["warm", "written under the lock", "after the lock"]);
+  });
+
+  // #1580: a row spooled under a held lock and still in the spool at a compaction missed the state block, and the seq it
+  // got when it was applied later put it past the recall boundary, so recall skipped it as "still in live context".
+  test("[#1580] D-1580-SPOOL-COMPACT-1: a prompt spooled under a held lock before a compaction reaches its state block and its recall boundary", async () => {
+    const sid = "lc1580";
+    const ups = (prompt) => JSON.stringify({ session_id: sid, cwd: repo, hook_event_name: "UserPromptSubmit", prompt });
+    assert.equal(timedRun(ups("warm the store for this session")).status, 0);
+    const release = await holdWriteLock(projectDb());
+    try {
+      assert.equal(timedRun(ups("the quokkafence migration runs on the staging shard")).status, 0);
+    } finally {
+      await release();
+    }
+    assert.equal(readRows("SELECT count(*) AS n FROM events WHERE session_id = ? AND body LIKE '%quokkafence%'", sid)[0].n, 0, "the row waits in the spool");
+    assert.equal(timedRun(JSON.stringify({ session_id: sid, cwd: repo, hook_event_name: "PreCompact", trigger: "auto" })).status, 0);
+    const start = timedRun(JSON.stringify({ session_id: sid, cwd: repo, hook_event_name: "SessionStart", source: "compact" }));
+    assert.equal(start.status, 0, start.stderr);
+    assert.ok(start.stdout.includes("the quokkafence migration runs on the staging shard"), "the state block holds the spooled prompt: " + start.stdout.slice(0, 400));
+    const [{ seq }] = readRows("SELECT seq FROM events WHERE session_id = ? AND body LIKE '%quokkafence%'", sid);
+    const [{ value }] = readRows("SELECT value FROM meta WHERE key = ?", COMPACTED_META_PREFIX + sid);
+    assert.ok(seq <= JSON.parse(value).seq, "the row is inside the recall boundary: seq " + seq + ", boundary " + value);
+  });
+
+  test("#1401: a 200 KB Bash PostToolUse under a held write lock still replaces fast, and the output is indexed after", async () => {
+    const warm = { session_id: "lk2", cwd: repo, hook_event_name: "UserPromptSubmit", prompt: "show the lockneedle line" };
+    assert.equal(timedRun(JSON.stringify(warm)).status, 0);
+    const lines = [];
+    for (let i = 0; lines.join("\n").length < 200 * 1024; i++) lines.push(i === 1500 ? "row 1500 lockneedle found here" : `row ${i} plain filler text for the log`);
+    const full = lines.join("\n");
+    const post = { session_id: "lk2", cwd: repo, hook_event_name: "PostToolUse", tool_name: "Bash", tool_use_id: "toolu_lk2",
+      tool_input: { command: "cat big.log", description: "big log" }, tool_response: { stdout: full, stderr: "", interrupted: false } };
+    // D-1401-LOCK-BASELINE-1: the same 200 KB PostToolUse with no lock (another session), run before, after and once more
+    // in this test, is the baseline: runner load slows both the same way. The lock may add under HOOK_TIMEOUT_MS / 2 to
+    // the median baseline; a hook that waits for the lock (DB_TIMEOUT_MS) adds 5000 ms and fails.
+    const free = (n) => timedRun(JSON.stringify({ ...post, session_id: "lk2b", tool_use_id: "toolu_lk2b" + n }));
+    const base = [free(1)];
+    const release = await holdWriteLock(projectDb());
+    let r;
+    try {
+      r = timedRun(JSON.stringify(post));
+    } finally {
+      await release();
+    }
+    base.push(free(2), free(3));
+    for (const b of base) assert.equal(b.status, 0, b.stderr);
+    const baseMs = base.map((b) => b.ms).sort((a, b) => a - b)[1];
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(r.ms < HOOK_TIMEOUT_MS, `hook took ${r.ms} ms under a held write lock; the host kills it at ${HOOK_TIMEOUT_MS} ms; stderr: ${r.stderr}`);
+    assert.ok(r.ms - baseMs < HOOK_TIMEOUT_MS / 2, `the held lock added ${r.ms - baseMs} ms (${r.ms} ms against a median of ${baseMs} ms with no lock: ${base.map((b) => b.ms).join(", ")}); stderr: ${r.stderr}`);
+    // Savings hold under the lock: the model gets a short replace that names the indexed output, not the full 200 KB.
+    assert.notEqual(r.stdout, "", "a replace decision, not an empty answer: " + r.stderr);
+    const out = JSON.parse(r.stdout).hookSpecificOutput.updatedToolOutput;
+    assert.ok(Buffer.byteLength(out.stdout) * 10 < Buffer.byteLength(full), `replaced ${Buffer.byteLength(out.stdout)} bytes`);
+    assert.ok(out.stdout.includes("ctx_search("));
+    // The lock is free: after the next hook in the project, the whole output is stored and searchable.
+    assert.equal(timedRun(JSON.stringify({ ...warm, prompt: "next" })).status, 0);
+    const src = readRows("SELECT id, bytes_total FROM sources WHERE session_id = ?", "lk2");
+    assert.deepEqual(src.map((x) => x.bytes_total), [Buffer.byteLength(full)], "one source row for the output");
+    assert.ok(readRows("SELECT ord FROM chunks WHERE source_id = ?", src[0].id).length > 0, "chunks stored");
+    assert.ok(readRows("SELECT ord FROM line_units WHERE source_id = ?", src[0].id).length > 0, "line units stored");
+  });
+
+  // #1401 follow-up (@ryanleecode, systemfsoftware/context-mode#4): after a compaction, a prompt runs recall
+  // (DECISIONS-r11 B). Another process holds the write lock (a second session indexes an output): the prompt still
+  // gets its recall block, fast, and the row still goes out once per session (the seen marker lands after the lock).
+  test("#1401: a compacted-session UserPromptSubmit under a held write lock still returns the recall block, once", async () => {
+    const s = "lk3";
+    const ups = (prompt) => JSON.stringify({ session_id: s, cwd: repo, hook_event_name: "UserPromptSubmit", prompt });
+    for (const p of [...FILLER, ...FILLER]) assert.equal(timedRun(ups(p)).status, 0);
+    assert.equal(timedRun(JSON.stringify({ session_id: s, cwd: repo, hook_event_name: "PostToolUse", tool_name: "Bash",
+      tool_use_id: "toolu_lk3", tool_input: { command: "npm run migrate:zebraquux" },
+      tool_response: { stdout: "", stderr: "zebraquux migration failed: ETIMEDOUT connecting to db-replica-7", is_error: true } })).status, 0);
+    let err = [];
+    for (const end = Date.now() + 5000; err.length === 0 && Date.now() < end; await new Promise((r) => setTimeout(r, 20))) {
+      err = readRows("SELECT seq FROM events WHERE session_id = ? AND kind = 'toolerr'", s);
+    }
+    assert.equal(err.length, 1, "the toolerr row is in the journal");
+    const compact = timedRun(JSON.stringify({ session_id: s, cwd: repo, hook_event_name: "SessionStart", source: "compact" }));
+    assert.equal(compact.status, 0, compact.stderr);
+    assert.notEqual(compact.stdout, "", "the state block after the compaction");
+    const release = await holdWriteLock(projectDb());
+    let r;
+    try {
+      r = timedRun(ups(ASK_ERROR));
+    } finally {
+      await release();
+    }
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(r.ms < HOOK_TIMEOUT_MS / 2, `hook took ${r.ms} ms under a held write lock; stderr: ${r.stderr}`);
+    assert.equal(r.stderr, "", "no hook error under the lock");
+    assert.notEqual(r.stdout, "", "the recall block, not an empty answer");
+    const text = JSON.parse(r.stdout).hookSpecificOutput.additionalContext;
+    assert.ok(text.startsWith(RECALL_OPEN_TAG + "\n") && text.endsWith("\n" + RECALL_CLOSE_TAG), text);
+    assert.ok(text.includes("#" + err[0].seq + " toolerr Bash: "), text);
+    assert.ok(text.includes("zebraquux migration failed: ETIMEDOUT connecting to db-replica-7"), text);
+    // The lock is free: the same question does not send the row again, and the prompt row written under the lock is kept.
+    const again = timedRun(ups(ASK_ERROR));
+    assert.equal(again.status, 0, again.stderr);
+    const next = again.stdout === "" ? null : JSON.parse(again.stdout).hookSpecificOutput.additionalContext;
+    assert.ok(next === null || !next.includes("#" + err[0].seq + " "), "row sent twice: " + String(next));
+    const asked = readRows("SELECT body FROM events WHERE session_id = ? AND kind = 'prompt' AND body = ?", s, ASK_ERROR);
+    assert.equal(asked.length, 2, "both prompt rows are in the journal");
+  });
+
+  // #1536 (@abdulkadirozyurt, Windows, 11 node processes on one store): a PostToolUse under another session's write lock
+  // leaves its whole output in the spool (D-1401-SPOOL-1). Each later hook write drained the spool first and indexed every
+  // pending output whole inside the hook, so a compacted-session prompt ended past the host's HOOK_TIMEOUT_MS and the host
+  // dropped its answer. The hook answers and ends inside the host's limit with its recall block, and the next hooks land
+  // each output whole (no output is lost), each of them inside the limit too.
+  const SPOOL_OUT_BYTES = 16 * 1024 * 1024;
+  const SPOOL_OUTS = 2;
+  // D-1536-SPOOL-PIECES-1: the spool files that wait, and the chunks and line units their progress rows hold. A hook
+  // that lands a piece leaves a file fewer, or the same files with more landed.
+  function spoolState(pending) {
+    const files = existsSync(pending) ? readdirSync(pending).filter((n) => n.endsWith(".json") || n.endsWith(".claim")).length : 0;
+    let landed = 0;
+    for (const { value } of readRows("SELECT value FROM meta WHERE key LIKE ?", SPOOL_DONE_META_PREFIX + "%")) {
+      const d = JSON.parse(value);
+      landed += d.c + d.u;
+    }
+    return { files, landed };
+  }
+  const spoolMoved = (was, now) => now.files < was.files || (now.files === was.files && now.landed > was.landed);
+  test("#1536: a compacted-session UserPromptSubmit with large outputs in the spool ends inside the hook limit, and the outputs land whole", { timeout: 600000 }, async () => {
+    const s = "sp1";
+    const ups = (prompt) => JSON.stringify({ session_id: s, cwd: repo, hook_event_name: "UserPromptSubmit", prompt });
+    for (const p of [...FILLER, ...FILLER]) assert.equal(timedRun(ups(p)).status, 0);
+    assert.equal(timedRun(JSON.stringify({ session_id: s, cwd: repo, hook_event_name: "PostToolUse", tool_name: "Bash",
+      tool_use_id: "toolu_sp1", tool_input: { command: "npm run migrate:zebraquux" },
+      tool_response: { stdout: "", stderr: "zebraquux migration failed: ETIMEDOUT connecting to db-replica-7", is_error: true } })).status, 0);
+    let err = [];
+    for (const end = Date.now() + 5000; err.length === 0 && Date.now() < end; await new Promise((r) => setTimeout(r, 20))) {
+      err = readRows("SELECT seq FROM events WHERE session_id = ? AND kind = 'toolerr'", s);
+    }
+    assert.equal(err.length, 1, "the toolerr row is in the journal");
+    assert.equal(timedRun(JSON.stringify({ session_id: s, cwd: repo, hook_event_name: "SessionStart", source: "compact" })).status, 0);
+    // Another session holds the write lock while two large Bash outputs come back: both wait in the spool.
+    const outs = [];
+    const release = await holdWriteLock(projectDb());
+    try {
+      for (let k = 0; k < SPOOL_OUTS; k++) {
+        const lines = [];
+        for (let i = 0, n = 0; n < SPOOL_OUT_BYTES; i++) {
+          const l = "row " + i + " of deploy log " + k + " shard " + (i % 97) + " took " + (i % 13) + " ms";
+          lines.push(l);
+          n += l.length + 1;
+        }
+        lines.push("spoolneedle" + k + " last line of deploy log " + k);
+        const full = lines.join("\n");
+        const r = timedRun(JSON.stringify({ session_id: s, cwd: repo, hook_event_name: "PostToolUse", tool_name: "Bash", tool_use_id: "toolu_sp1_" + k,
+          tool_input: { command: "cat deploy-" + k + ".log", description: "deploy log " + k }, tool_response: { stdout: full, stderr: "", interrupted: false } }));
+        assert.equal(r.status, 0, r.stderr);
+        outs.push({ k, full, lines: lines.length });
+      }
+    } finally {
+      await release();
+    }
+    const pending = join(dirname(projectDb()), "pending");
+    assert.ok(spoolState(pending).files >= SPOOL_OUTS, "the outputs wait in the spool: " + JSON.stringify(spoolState(pending)));
+    const r = timedRun(ups(ASK_ERROR));
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(r.ms < HOOK_TIMEOUT_MS, `the prompt hook took ${r.ms} ms with ${SPOOL_OUTS} outputs of ${SPOOL_OUT_BYTES} B in the spool; the host kills it at ${HOOK_TIMEOUT_MS} ms`);
+    assert.notEqual(r.stdout, "", "the recall block, not an empty answer: " + r.stderr);
+    const text = JSON.parse(r.stdout).hookSpecificOutput.additionalContext;
+    assert.ok(text.includes("#" + err[0].seq + " toolerr Bash: "), text);
+    // The next hooks of the project land the outputs, each hook inside the host's limit, and each one lands at least
+    // one piece, so the spool empties however slow the machine is (D-1536-SPOOL-PIECES-1).
+    for (let i = 0, was = spoolState(pending); was.files > 0; i++) {
+      const n = timedRun(ups("next step " + i));
+      assert.equal(n.status, 0, n.stderr);
+      assert.ok(n.ms < HOOK_TIMEOUT_MS, `hook ${i} after the prompt took ${n.ms} ms; the host kills it at ${HOOK_TIMEOUT_MS} ms`);
+      const now = spoolState(pending);
+      assert.ok(spoolMoved(was, now), `hook ${i} landed no piece: ${JSON.stringify(was)} -> ${JSON.stringify(now)}; stderr: ${n.stderr}`);
+      was = now;
+    }
+    for (const o of outs) {
+      const src = readRows("SELECT id, bytes_total FROM sources WHERE session_id = ? AND label LIKE ?", s, "Bash:cat deploy-" + o.k + ".log#%");
+      assert.deepEqual(src.map((x) => x.bytes_total), [Buffer.byteLength(o.full)], "one source row for output " + o.k);
+      assert.equal(readRows("SELECT ord FROM chunks WHERE source_id = ?", src[0].id).length, chunkText(o.full, "text", REPLACE_CHUNK_BYTES).length, "every chunk of output " + o.k);
+      assert.equal(readRows("SELECT ord FROM line_units WHERE source_id = ?", src[0].id).length, o.lines, "every line unit of output " + o.k);
+      assert.equal(readRows("SELECT source_id FROM chunks WHERE chunks MATCH ?", "spoolneedle" + o.k).map((x) => x.source_id).join(), String(src[0].id), "the last line of output " + o.k + " is searchable");
+    }
+  });
+
+  // #1536: the host's HOOK_TIMEOUT_MS runs from the spawn of the hook process. The unit ranking stopped at
+  // HOOK_TIMEOUT_MS - RECALL_RANK_MARGIN_MS after recall's own start (D-1504-RECALL-ROOM-1), so the time the hook spent
+  // before recall (node start, store opens, pending writes, all slower on the reporter's machine) moved the ranking's end
+  // past the host's limit. Seam: the hook gets its stdin that late after its spawn, so recall starts once the ranking's
+  // time is over: the rows go out with no unit line, inside the limit. With its time, the same prompt ranks the units.
+  function lateRun(input, delayMs, dir) {
+    const env = { PATH: process.env.PATH, HOME: root, USERPROFILE: root, CLAUDE_PROJECT_DIR: dir };
+    return new Promise((resolve) => {
+      const t0 = Date.now();
+      const child = spawn(process.execPath, [ENTRY, "--agent", "claude-code"], { cwd: dir, env });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (d) => { stdout += d; });
+      child.stderr.on("data", (d) => { stderr += d; });
+      child.on("close", (status) => resolve({ status, stdout, stderr, ms: Date.now() - t0 }));
+      setTimeout(() => child.stdin.end(input), delayMs);
+    });
+  }
+
+  test("#1536: the unit ranking deadline counts from the hook process start, so a late recall sends its rows without units", async () => {
+    const s = "sp2";
+    // A linked worktree of the same repo: the same store, so the line units of the tests above keep their weight in the
+    // unit ranking, and recall rows of its own: the 16 MB journal rows of the spool test above stay out of this test's
+    // row ranking, which runs whole in every hook and is not the clock this test checks.
+    const wt = join(root, "wt-late");
+    execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base"]);
+    execFileSync("git", ["-C", repo, "worktree", "add", "-q", "--detach", wt]);
+    const ASK = "why did the wombatx migration fail with ETIMEDOUT";
+    const ups = (prompt) => JSON.stringify({ session_id: s, cwd: wt, hook_event_name: "UserPromptSubmit", prompt });
+    for (const p of [...FILLER, ...FILLER]) assert.equal(timedRun(ups(p), wt).status, 0);
+    const lines = [];
+    for (let i = 0, n = 0; n < SYNC_INDEX_MAX_BYTES - 2000; i++) {
+      const l = "step " + i + " of the wombatx migration on db-replica-" + (i % 9) + " waited " + (i % 17) + " s";
+      lines.push(l);
+      n += Buffer.byteLength(l, "utf8") + 1;
+    }
+    assert.equal(timedRun(JSON.stringify({ session_id: s, cwd: wt, hook_event_name: "PostToolUse", tool_name: "Bash", tool_use_id: "toolu_sp2",
+      tool_input: { command: "cat migrate.log", description: "migrate log" }, tool_response: { stdout: lines.join("\n"), stderr: "", interrupted: false } }), wt).status, 0);
+    assert.equal(timedRun(JSON.stringify({ session_id: s, cwd: wt, hook_event_name: "PostToolUse", tool_name: "Bash",
+      tool_use_id: "toolu_sp2e", tool_input: { command: "npm run migrate:wombatx" },
+      tool_response: { stdout: "", stderr: "wombatx migration failed: ETIMEDOUT connecting to db-replica-7", is_error: true } }), wt).status, 0);
+    let err = [];
+    for (const end = Date.now() + 5000; err.length === 0 && Date.now() < end; await new Promise((r) => setTimeout(r, 20))) {
+      err = readRows("SELECT seq FROM events WHERE session_id = ? AND kind = 'toolerr'", s);
+    }
+    assert.equal(err.length, 1, "the toolerr row is in the journal");
+    assert.ok(readRows("SELECT 1 AS x FROM line_units WHERE session_id = ? LIMIT 1", s).length === 1, "the session has line units");
+    assert.equal(timedRun(JSON.stringify({ session_id: s, cwd: wt, hook_event_name: "SessionStart", source: "compact" }), wt).status, 0);
+    const late = await lateRun(ups(ASK), HOOK_TIMEOUT_MS - RECALL_RANK_MARGIN_MS + 200, wt);
+    assert.equal(late.status, 0, late.stderr);
+    assert.ok(late.ms < HOOK_TIMEOUT_MS, `the late hook took ${late.ms} ms; the host kills it at ${HOOK_TIMEOUT_MS} ms`);
+    assert.notEqual(late.stdout, "", "the recall rows were lost: " + late.stderr);
+    const text = JSON.parse(late.stdout).hookSpecificOutput.additionalContext;
+    assert.ok(text.includes("#" + err[0].seq + " toolerr Bash: "), text);
+    assert.ok(!text.split("\n").some((l) => l.startsWith("@")), "a unit line after the ranking's time was over: " + text);
+    const now = timedRun(ups(ASK), wt);
+    assert.equal(now.status, 0, now.stderr);
+    assert.notEqual(now.stdout, "", "the unit lines, not an empty answer: " + now.stderr);
+    assert.ok(JSON.parse(now.stdout).hookSpecificOutput.additionalContext.split("\n").some((l) => l.startsWith("@")), "with its time the prompt ranks the units");
+  });
+
+  // #1536: the host kills a hook at its limit, also while a spooled output lands. The store keeps how much of the
+  // output landed with its source id (D-1536-SPOOL-PIECES-1), so the next hooks finish it: one source row, each chunk
+  // and line unit once, the last line searchable, and no progress row left.
+  test("#1536: a prompt hook killed while a spooled output lands leaves one source row, and the next hooks land each chunk and line unit once", { timeout: 600000 }, async () => {
+    const s = "sp3";
+    for (const p of FILLER) assert.equal(timedRun(JSON.stringify({ session_id: s, cwd: repo, hook_event_name: "UserPromptSubmit", prompt: p })).status, 0);
+    const lines = [];
+    for (let i = 0, n = 0; n < SPOOL_OUT_BYTES; i++) {
+      const l = "row " + i + " of kill log shard " + (i % 97) + " took " + (i % 13) + " ms";
+      lines.push(l);
+      n += l.length + 1;
+    }
+    lines.push("killneedle last line of the kill log");
+    const full = lines.join("\n");
+    const release = await holdWriteLock(projectDb());
+    try {
+      const r = timedRun(JSON.stringify({ session_id: s, cwd: repo, hook_event_name: "PostToolUse", tool_name: "Bash", tool_use_id: "toolu_sp3",
+        tool_input: { command: "cat kill.log", description: "kill log" }, tool_response: { stdout: full, stderr: "", interrupted: false } }));
+      assert.equal(r.status, 0, r.stderr);
+    } finally {
+      await release();
+    }
+    const pending = join(dirname(projectDb()), "pending");
+    assert.ok(spoolState(pending).files >= 1, "the output waits in the spool");
+    const env = { PATH: process.env.PATH, HOME: root, USERPROFILE: root, CLAUDE_PROJECT_DIR: repo };
+    // A hook is killed as soon as the output's progress row moves, so in the middle of its run. A hook that ends
+    // before the kill still lands its piece; the next one is killed then. Every hook lands a piece, so this ends.
+    let kills = 0;
+    for (let k = 0, was = spoolState(pending); kills === 0 && was.files > 0; k++) {
+      const signal = await new Promise((resolve) => {
+        const child = spawn(process.execPath, [ENTRY, "--agent", "claude-code"], { cwd: repo, env, stdio: ["pipe", "ignore", "ignore"] });
+        let done = false;
+        child.on("close", (code, sig) => { done = true; resolve(sig); });
+        child.stdin.end(JSON.stringify({ session_id: s, cwd: repo, hook_event_name: "UserPromptSubmit", prompt: "kill me while the log lands " + k }));
+        const poll = () => {
+          if (done) return;
+          if (spoolMoved(was, spoolState(pending))) child.kill("SIGKILL");
+          else setTimeout(poll, 5);
+        };
+        poll();
+      });
+      if (signal === "SIGKILL") kills++;
+      // The killed hook's claim is old for the next hooks, as after SPOOL_CLAIM_STALE_MS.
+      for (const n of readdirSync(pending)) if (n.endsWith(".claim")) utimesSync(join(pending, n), new Date(0), new Date(0));
+      const now = spoolState(pending);
+      assert.ok(spoolMoved(was, now), `hook ${k} landed no piece: ${JSON.stringify(was)} -> ${JSON.stringify(now)}`);
+      was = now;
+    }
+    assert.equal(kills, 1, "a hook was killed while the output landed");
+    for (let i = 0, was = spoolState(pending); was.files > 0; i++) {
+      const n = timedRun(JSON.stringify({ session_id: s, cwd: repo, hook_event_name: "UserPromptSubmit", prompt: "after the kill " + i }));
+      assert.equal(n.status, 0, n.stderr);
+      assert.ok(n.ms < HOOK_TIMEOUT_MS, `hook ${i} after the kill took ${n.ms} ms; the host kills it at ${HOOK_TIMEOUT_MS} ms`);
+      const now = spoolState(pending);
+      assert.ok(spoolMoved(was, now), `hook ${i} after the kill landed no piece: ${JSON.stringify(was)} -> ${JSON.stringify(now)}; stderr: ${n.stderr}`);
+      was = now;
+    }
+    const src = readRows("SELECT id, bytes_total FROM sources WHERE label = ?", "Bash:cat kill.log#toolu_sp3");
+    assert.deepEqual(src.map((x) => x.bytes_total), [Buffer.byteLength(full)], "one source row for the output");
+    const want = chunkText(full, "text", REPLACE_CHUNK_BYTES).length;
+    assert.deepEqual(readRows("SELECT count(*) AS n, count(DISTINCT ord) AS d FROM chunks WHERE source_id = ?", src[0].id)[0], { n: want, d: want }, "each chunk once");
+    assert.deepEqual(readRows("SELECT count(*) AS n, count(DISTINCT ord) AS d FROM line_units WHERE source_id = ?", src[0].id)[0], { n: lines.length, d: lines.length }, "each line unit once");
+    assert.equal(readRows("SELECT source_id FROM chunks WHERE chunks MATCH ?", "killneedle").map((x) => x.source_id).join(), String(src[0].id), "the last line is searchable");
+    assert.deepEqual(readRows("SELECT key FROM meta WHERE key LIKE 'spool%'"), [], "no progress row left");
+  });
+
+  // #1545: a PostToolUse output over SYNC_INDEX_MAX_BYTES with no lock was indexed whole before the hook answered, in
+  // one run with no time budget (16 MB: 5.3 s on macOS, past the host's HOOK_TIMEOUT_MS), and a hook the host killed
+  // there lost the rest of the output for good. F1 (DECISIONS-r9, 09-hooks.md 4.6): the chunk write never blocks the
+  // decision. The hook answers with its replace and ends inside the limit; the output lands in pieces with a progress
+  // row (D-1536-SPOOL-PIECES-1), so the next hooks finish it: one source row, each chunk and line unit once.
+  function bigLog(name, needle) {
+    const lines = [];
+    for (let i = 0, n = 0; n < SPOOL_OUT_BYTES; i++) {
+      const l = "row " + i + " of " + name + " shard " + (i % 97) + " took " + (i % 13) + " ms";
+      lines.push(l);
+      n += l.length + 1;
+    }
+    lines.push(needle + " last line of " + name);
+    return { full: lines.join("\n"), lines: lines.length };
+  }
+  const bigPost = (s, id, cmd, full) => JSON.stringify({ session_id: s, cwd: repo, hook_event_name: "PostToolUse", tool_name: "Bash", tool_use_id: id,
+    tool_input: { command: cmd, description: cmd }, tool_response: { stdout: full, stderr: "", interrupted: false } });
+  // The next hooks of the project land what waits; each ends inside the host's limit and lands a piece.
+  function landRest(s, what) {
+    const pending = join(dirname(projectDb()), "pending");
+    for (let i = 0, was = spoolState(pending); was.files > 0; i++) {
+      for (const n of readdirSync(pending)) if (n.endsWith(".claim")) utimesSync(join(pending, n), new Date(0), new Date(0));
+      const n = timedRun(JSON.stringify({ session_id: s, cwd: repo, hook_event_name: "UserPromptSubmit", prompt: what + " " + i }));
+      assert.equal(n.status, 0, n.stderr);
+      assert.ok(n.ms < HOOK_TIMEOUT_MS, `hook ${i} after ${what} took ${n.ms} ms; the host kills it at ${HOOK_TIMEOUT_MS} ms`);
+      const now = spoolState(pending);
+      assert.ok(spoolMoved(was, now), `hook ${i} after ${what} landed no piece: ${JSON.stringify(was)} -> ${JSON.stringify(now)}; stderr: ${n.stderr}`);
+      was = now;
+    }
+  }
+  // Search finds the output as the sync path stores it: one source row, the REPLACE_CHUNK_BYTES chunks and the line
+  // units of the whole text, each once, and the last line.
+  function assertLanded(label, o, needle) {
+    const src = readRows("SELECT id, bytes_total FROM sources WHERE label = ?", label);
+    assert.deepEqual(src.map((x) => x.bytes_total), [Buffer.byteLength(o.full)], "one source row for " + label);
+    const want = chunkText(o.full, "text", REPLACE_CHUNK_BYTES).length;
+    assert.deepEqual(readRows("SELECT count(*) AS n, count(DISTINCT ord) AS d FROM chunks WHERE source_id = ?", src[0].id)[0], { n: want, d: want }, "each chunk of " + label + " once");
+    assert.deepEqual(readRows("SELECT count(*) AS n, count(DISTINCT ord) AS d FROM line_units WHERE source_id = ?", src[0].id)[0], { n: o.lines, d: o.lines }, "each line unit of " + label + " once");
+    assert.equal(readRows("SELECT source_id FROM chunks WHERE chunks MATCH ?", needle).map((x) => x.source_id).join(), String(src[0].id), "the last line of " + label + " is searchable");
+  }
+
+  // The hook run; atAnswer() runs once, when the first byte of the hook's answer comes.
+  function answerRun(input, atAnswer) {
+    const env = { PATH: process.env.PATH, HOME: root, USERPROFILE: root, CLAUDE_PROJECT_DIR: repo };
+    return new Promise((resolve) => {
+      const t0 = Date.now();
+      const child = spawn(process.execPath, [ENTRY, "--agent", "claude-code"], { cwd: repo, env });
+      let stdout = "";
+      let stderr = "";
+      let answer;
+      child.stdout.on("data", (d) => {
+        if (answer === undefined) answer = { ms: Date.now() - t0, ...atAnswer() };
+        stdout += d;
+      });
+      child.stderr.on("data", (d) => { stderr += d; });
+      child.on("close", (status) => resolve({ status, stdout, stderr, ms: Date.now() - t0, answer }));
+      child.stdin.end(input);
+    });
+  }
+
+  test("#1545: a Bash PostToolUse over SYNC_INDEX_MAX_BYTES with no lock answers before its output is indexed and ends inside the hook limit, and the output lands whole", { timeout: 600000 }, async () => {
+    const s = "bp1";
+    assert.equal(timedRun(JSON.stringify({ session_id: s, cwd: repo, hook_event_name: "UserPromptSubmit", prompt: "show the bigpostneedle line" })).status, 0);
+    const o = bigLog("big post log", "bigpostneedle");
+    const label = "Bash:cat bigpost.log#toolu_bp1";
+    const r = await answerRun(bigPost(s, "toolu_bp1", "cat bigpost.log", o.full),
+      () => readRows("SELECT count(*) AS units FROM line_units WHERE source_id IN (SELECT id FROM sources WHERE label = ?)", label)[0]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(r.answer !== undefined, "a replace decision, not an empty answer: " + r.stderr);
+    assert.ok(r.answer.units < o.lines, `the hook answered at ${r.answer.ms} ms, after all ${r.answer.units} line units of its output landed: the index blocked the answer`);
+    assert.ok(r.ms < HOOK_TIMEOUT_MS, `the PostToolUse hook took ${r.ms} ms for a ${SPOOL_OUT_BYTES} B output with no lock; the host kills it at ${HOOK_TIMEOUT_MS} ms`);
+    // Savings hold: the model gets a short replace that names the indexed output, not the 16 MB.
+    assert.notEqual(r.stdout, "", "a replace decision, not an empty answer: " + r.stderr);
+    const out = JSON.parse(r.stdout).hookSpecificOutput.updatedToolOutput;
+    assert.ok(Buffer.byteLength(out.stdout) * 10 < Buffer.byteLength(o.full), `replaced ${Buffer.byteLength(out.stdout)} bytes`);
+    assert.ok(out.stdout.includes("ctx_search("), out.stdout);
+    landRest(s, "the big post");
+    assertLanded("Bash:cat bigpost.log#toolu_bp1", o, "bigpostneedle");
+    assert.deepEqual(readRows("SELECT key FROM meta WHERE key LIKE ?", SPOOL_DONE_META_PREFIX + "%"), [], "no progress row left");
+  });
+
+  test("#1545: a PostToolUse hook killed while its large output lands leaves one source row, and the next hooks land each chunk and line unit once", { timeout: 600000 }, async () => {
+    const s = "bp2";
+    assert.equal(timedRun(JSON.stringify({ session_id: s, cwd: repo, hook_event_name: "UserPromptSubmit", prompt: "kill the post hook" })).status, 0);
+    const env = { PATH: process.env.PATH, HOME: root, USERPROFILE: root, CLAUDE_PROJECT_DIR: repo };
+    const topChunk = () => readRows("SELECT rowid AS r FROM chunks ORDER BY rowid DESC LIMIT 1")[0]?.r ?? 0;
+    // The host kills the hook as soon as the output's first chunks are in the store, so in the middle of the index. A
+    // hook that ends before the kill still lands its output; the next try, a new output, is killed then.
+    const outs = [];
+    let kills = 0;
+    for (let k = 0; kills === 0 && k < 3; k++) {
+      const o = { ...bigLog("post kill log " + k, "postkillneedle" + k), k };
+      outs.push(o);
+      const before = topChunk();
+      const signal = await new Promise((resolve) => {
+        const child = spawn(process.execPath, [ENTRY, "--agent", "claude-code"], { cwd: repo, env, stdio: ["pipe", "ignore", "ignore"] });
+        let done = false;
+        child.on("close", (code, sig) => { done = true; resolve(sig); });
+        child.stdin.end(bigPost(s, "toolu_bp2_" + k, "cat postkill-" + k + ".log", o.full));
+        const poll = () => {
+          if (done) return;
+          if (topChunk() > before) child.kill("SIGKILL");
+          else setTimeout(poll, 5);
+        };
+        poll();
+      });
+      if (signal === "SIGKILL") kills++;
+    }
+    assert.equal(kills, 1, "a PostToolUse hook was killed while its output landed");
+    landRest(s, "the kill");
+    for (const o of outs) assertLanded("Bash:cat postkill-" + o.k + ".log#toolu_bp2_" + o.k, o, "postkillneedle" + o.k);
+    assert.deepEqual(readRows("SELECT key FROM meta WHERE key LIKE ?", SPOOL_DONE_META_PREFIX + "%"), [], "no progress row left");
+  });
+
+  // D-SPOOL-LIVE-CLAIM-1: a hook that stalls past SPOOL_CLAIM_STALE_MS (a stopped process, a machine that sleeps) still
+  // holds its claim. Another hook took the claim by its age alone and landed the output from the progress row, and the
+  // stalled hook then went on from its own count: chunks written twice, and its rename or unlink failed on a file the
+  // other hook had. A claim whose hook is alive stays with it; a claim that old past any stall goes back to the queue,
+  // and a run whose progress row moved under it writes nothing more and leaves the file to the other hook.
+  test("[D-SPOOL-LIVE-CLAIM-1] a stopped hook keeps its claim on a spooled output, and after a takeover it writes no piece twice", { skip: process.platform === "win32" ? "no SIGSTOP on Windows" : false, timeout: 600000 }, async () => {
+    const s = "sp5";
+    assert.equal(timedRun(JSON.stringify({ session_id: s, cwd: repo, hook_event_name: "UserPromptSubmit", prompt: "stall the drain" })).status, 0);
+    const o = bigLog("stall log", "stallneedle");
+    const release = await holdWriteLock(projectDb());
+    try {
+      const r = timedRun(bigPost(s, "toolu_sp5", "cat stall.log", o.full));
+      assert.equal(r.status, 0, r.stderr);
+    } finally {
+      await release();
+    }
+    const env = { PATH: process.env.PATH, HOME: root, USERPROFILE: root, CLAUDE_PROJECT_DIR: repo };
+    const pending = join(dirname(projectDb()), "pending");
+    const claims = () => readdirSync(pending).filter((n) => n.endsWith(".claim"));
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    // A second process waits for the write lock on "lock" and gives it back on "free". It gets the lock when the hook
+    // commits a piece, so the hook is then between two pieces: making the next one or waiting for the lock.
+    const locker = spawn(process.execPath, ["-e", "const{DatabaseSync}=require('node:sqlite');const h=new DatabaseSync(process.argv[1],{timeout:60000});" +
+      "require('node:readline').createInterface({input:process.stdin}).on('line',(l)=>{if(l==='lock')h.exec('BEGIN IMMEDIATE');else h.exec('COMMIT');process.stdout.write(l+'\\n');});", projectDb()],
+      { stdio: ["pipe", "pipe", "inherit"] });
+    const said = (word) => new Promise((resolve) => {
+      let got = "";
+      const on = (d) => {
+        got += d;
+        if (got.includes(word + "\n")) { locker.stdout.off("data", on); resolve(); }
+      };
+      locker.stdout.on("data", on);
+      locker.stdin.write(word + "\n");
+    });
+    // A prompt hook drains the spooled output, a piece at a time. Once it holds the claim and the output's progress row
+    // is in, the second process waits for the lock and gets it at the hook's next commit; the hook is stopped then,
+    // between two pieces, its claim held.
+    let a;
+    try {
+      for (let k = 0; a === undefined && k < 8 && spoolState(pending).files > 0; k++) {
+        const child = spawn(process.execPath, [ENTRY, "--agent", "claude-code"], { cwd: repo, env, stdio: ["pipe", "ignore", "pipe"] });
+        const run = { child, stderr: "", ended: false };
+        child.stderr.on("data", (d) => { run.stderr += d; });
+        run.closed = new Promise((r) => child.on("close", () => { run.ended = true; r(); }));
+        child.stdin.end(JSON.stringify({ session_id: s, cwd: repo, hook_event_name: "UserPromptSubmit", prompt: "drain the stall log " + k }));
+        const progress = () => readRows("SELECT count(*) AS n FROM meta WHERE key LIKE ?", SPOOL_DONE_META_PREFIX + "%")[0].n;
+        while (!run.ended && (claims().length === 0 || progress() === 0)) await sleep(1);
+        if (!run.ended) {
+          await said("lock");
+          child.kill("SIGSTOP");
+          await sleep(50);
+          await said("free");
+          if (claims().length === 1) a = run;
+          else child.kill("SIGCONT");
+        }
+        if (a === undefined) await run.closed;
+      }
+    } finally {
+      locker.stdin.end();
+    }
+    assert.ok(a !== undefined, "a prompt hook was stopped while the spooled output landed");
+    try {
+      // Past SPOOL_CLAIM_STALE_MS, the claim of a live hook stays with it: the next hook lands none of the output.
+      const old = new Date(Date.now() - SPOOL_CLAIM_STALE_MS - 5000);
+      for (const n of claims()) utimesSync(join(pending, n), old, old);
+      const was = spoolState(pending);
+      const held = claims();
+      const b = timedRun(JSON.stringify({ session_id: s, cwd: repo, hook_event_name: "UserPromptSubmit", prompt: "while the drain is stopped" }));
+      assert.equal(b.status, 0, b.stderr);
+      assert.deepEqual({ claims: claims(), landed: spoolState(pending).landed }, { claims: held, landed: was.landed }, "a hook took the claim of a live hook");
+      // A claim that old past any stall goes back to the queue: the next hook goes on from the progress row.
+      for (const n of claims()) utimesSync(join(pending, n), new Date(0), new Date(0));
+      const c = timedRun(JSON.stringify({ session_id: s, cwd: repo, hook_event_name: "UserPromptSubmit", prompt: "after the claim was left" }));
+      assert.equal(c.status, 0, c.stderr);
+      assert.ok(spoolMoved(was, spoolState(pending)), "the left claim went back to the queue and a piece landed");
+    } finally {
+      a.child.kill("SIGCONT");
+      await a.closed;
+    }
+    assert.ok(!a.stderr.includes("write failed"), "the stopped hook failed on the file another hook took: " + a.stderr);
+    landRest(s, "the stall");
+    assertLanded("Bash:cat stall.log#toolu_sp5", o, "stallneedle");
+    assert.deepEqual(readRows("SELECT key FROM meta WHERE key LIKE ?", SPOOL_DONE_META_PREFIX + "%"), [], "no progress row left");
+  });
+
+  // D-1536-SPOOL-PIECE-TIME-1: a run past its drain time still lands one piece, so the queue moves on any machine; that
+  // piece is the work a late run adds to the hook's time. A 1 MB piece of 48-byte chunks is about 29,000 chunk rows: on a
+  // loaded runner the landing hook ended past HOOK_TIMEOUT_MS (5,740 and 6,751 ms on windows-latest and macos-latest).
+  // An output larger than INDEX_WRITE_CHUNK lands in pieces of at most SPOOL_PIECE_BYTES, and a paused file goes back
+  // to the queue by a rename, not a rewrite of the whole output.
+  test("#1536: a hook that drains past its drain time lands one piece of at most SPOOL_PIECE_BYTES, and the paused spool file goes back to the queue unchanged", { timeout: 600000 }, async () => {
+    const s = "bp3";
+    assert.equal(timedRun(JSON.stringify({ session_id: s, cwd: repo, hook_event_name: "UserPromptSubmit", prompt: "late piece" })).status, 0);
+    const o = bigLog("late piece log", "latepieceneedle");
+    const r = await answerRun(bigPost(s, "toolu_bp3", "cat latepiece.log", o.full), () => ({}));
+    assert.equal(r.status, 0, r.stderr);
+    const pending = join(dirname(projectDb()), "pending");
+    const queued = readdirSync(pending).filter((n) => n.endsWith(".json"));
+    assert.equal(queued.length, 1, "the rest of the output waits in the queue: " + readdirSync(pending).join(", "));
+    const file = join(pending, queued[0]);
+    const progress = () => JSON.parse(readRows("SELECT value FROM meta WHERE key = ?", SPOOL_DONE_META_PREFIX + queued[0])[0].value);
+    const chunks = chunkText(o.full, "text", REPLACE_CHUNK_BYTES);
+    const units = buildUnits(o.full);
+    const ino = statSync(file).ino;
+    const was = progress();
+    // The run's clock starts at the hook process start (D-1536-HOOK-RUN-1): its stdin comes after its drain time.
+    const late = await lateRun(JSON.stringify({ session_id: s, cwd: repo, hook_event_name: "UserPromptSubmit", prompt: "late piece next" }), SPOOL_DRAIN_MS + 500, repo);
+    assert.equal(late.status, 0, late.stderr);
+    const now = progress();
+    let bytes = 0;
+    for (let i = was.c; i < now.c; i++) bytes += chunks[i].bytes;
+    for (let i = was.u; i < now.u; i++) bytes += units[i].body.length;
+    assert.ok(now.c + now.u > was.c + was.u, `the late hook landed no piece: ${JSON.stringify(was)} -> ${JSON.stringify(now)}; stderr: ${late.stderr}`);
+    assert.ok(bytes <= SPOOL_PIECE_BYTES, `the late hook landed ${bytes} B (${now.c - was.c} chunks, ${now.u - was.u} line units); a piece is at most ${SPOOL_PIECE_BYTES} B`);
+    assert.equal(statSync(file).ino, ino, "the paused spool file was written again, not put back in the queue");
+    landRest(s, "the late piece");
+    assertLanded("Bash:cat latepiece.log#toolu_bp3", o, "latepieceneedle");
+    assert.deepEqual(readRows("SELECT key FROM meta WHERE key LIKE ?", SPOOL_DONE_META_PREFIX + "%"), [], "no progress row left");
   });
 
   test("GP7/codex-session-project-dir: codex sessions in X and Y write to their own project", () => {
@@ -1849,7 +3367,7 @@ describe("PRD-v2 section 10: PreToolUse module load set", { concurrency: CONC },
 describe("PRD-v2 section 10: hook never errors (D-HNE-GUARD-1)", () => {
   // D-HNE-GUARD-1 (owner decision 2026-10-29): a hook never errors. On any internal failure it exits 0 with a valid decision
   // for its host: own ctx_* tools allowed, flooding tools denied with the redirect plus "run ctx_doctor", and the error with
-  // its stack in <HOME>/.context-mode/hook-errors.log. Runs the built bundle for all 10 hosts (CM_HNE_BUNDLE overrides it).
+  // its stack in <HOME>/.context-mode/hook-errors.log. Runs the built bundle for all 11 hosts (CM_HNE_BUNDLE overrides it).
   const REPO = join(import.meta.dirname, "..");
   let root;
   let bundle;
@@ -1887,8 +3405,10 @@ describe("PRD-v2 section 10: hook never errors (D-HNE-GUARD-1)", () => {
     zcode: { pay: (t, i) => SNAKE("PreToolUse", t, i), shell: "Bash", own: "mcp__context-mode__ctx_execute", safe: "TodoWrite" },
     pi: { pay: (t, i) => ({ type: "tool_call", sessionId: "s1", cwd: repo, toolName: t, input: i }), shell: "bash", own: "ctx_execute", safe: "todo" },
     opencode: { pay: (t, i) => ({ type: "execute.before", sessionID: "s1", directory: repo, tool: t, args: i }), shell: "bash", own: "context-mode_ctx_execute", safe: "todowrite" },
+    omp: { pay: (t, i) => ({ type: "tool_call", sessionId: "s1", cwd: repo, toolName: t, input: i }), shell: "bash", own: "ctx_execute", safe: "todo" }, // ADR-0026: the Pi wire
   };
-  const EXIT2 = new Set(["kiro", "pi", "opencode"]); // these hosts deny by exit code 2 and text
+  const EXIT2 = new Set(["kiro", "pi", "opencode", "omp"]); // these hosts deny by exit code 2 and text
+  const INPROC = new Set(["pi", "opencode", "omp"]); // installMode "in-process": ctx_* tools live in the host process, no MCP server
 
   function run(host, payload, { fault, env = {}, preload } = {}) {
     const home = mkdtempSync(join(root, "home-"));
@@ -1944,18 +3464,48 @@ describe("PRD-v2 section 10: hook never errors (D-HNE-GUARD-1)", () => {
       });
     }
 
-    test(`[D-HNE-GUARD-1] ${host}: Node below 24.15 gives the same failure decision and does not crash at load`, () => {
-      const pre = join(root, "oldnode.cjs");
-      writeFileSync(pre, "Object.defineProperty(process, 'version', { value: 'v22.1.0' });");
-      const r = run(host, h.pay(h.shell, CMD), { preload: pre });
-      const reason = denyText(host, r);
-      assert.notEqual(reason, null, `${host} old node not a deny: status=${r.status} stderr=${r.stderr.slice(0, 200)}`);
-      assert.ok(reason.includes("NODE_TOO_OLD"), reason);
-      assert.ok(reason.includes("ctx_doctor"), reason);
-      assert.equal(logLines(r.home)[0].stage, "node");
-      const own = run(host, h.pay(h.own, { code: "1" }), { preload: pre });
-      assert.equal(own.status, 0);
-      assert.equal(denyText(host, own), null);
+    // D-1370-OLDNODE-ALLOW-1 (#1370): on Node below 24.15 the MCP server runs on the same node and is degraded (PRD §13: it
+    // lists ctx_doctor only), so a deny that redirects to ctx_execute blocks the host. The 8 server hosts allow and still log
+    // the error (D5); Pi and OpenCode register ctx_* in-process with no version gate, so their redirect target exists.
+    test(`[D-1370] ${host}: Node below 24.15 ${INPROC.has(host) ? "keeps the redirect deny (ctx_* is in-process)" : "allows shell, large Read, Grep and fetch"}`, () => {
+      const big = join(root, "big-1370.txt");
+      writeFileSync(big, "x".repeat(40000));
+      for (const v of ["v22.1.0", "v18.20.5"]) {
+        const pre = join(root, `oldnode-${v}.cjs`);
+        writeFileSync(pre, `Object.defineProperty(process, 'version', { value: '${v}' });`);
+        const calls = [[h.shell, CMD], ["Read", { file_path: big }], ["Grep", { pattern: "x" }], ["WebFetch", { url: "https://example.com" }]];
+        for (const [tool, input] of calls) {
+          const r = run(host, h.pay(tool, input), { preload: pre });
+          const reason = denyText(host, r);
+          if (INPROC.has(host)) {
+            if (tool !== h.shell) continue;
+            assert.notEqual(reason, null, `${host}/${v} in-process shell keeps the deny: stdout=${r.stdout.slice(0, 200)}`);
+            assert.ok(reason.includes("NODE_TOO_OLD") && reason.includes("ctx_doctor"), reason);
+          } else {
+            assert.equal(r.status, 0, `${host}/${v}/${tool} exit ${r.status}: ${r.stderr.slice(0, 200)}`);
+            assert.equal(reason, null, `${host}/${v}/${tool} must not be denied (the degraded server has no ctx_execute): ${r.stdout.slice(0, 300)}`);
+            if (r.stdout !== "") JSON.parse(r.stdout); // a valid document for the host (Copilot CLI)
+          }
+          assert.ok(r.stderr.includes("NODE_TOO_OLD") || r.stderr.includes("needs Node 24.15.0"), `${host}/${v} stderr names the error: ${r.stderr.slice(0, 200)}`);
+          assert.equal(logLines(r.home)[0]?.stage, "node", `${host}/${v}/${tool} hook-errors.log line`);
+        }
+        const own = run(host, h.pay(h.own, { code: "1" }), { preload: pre });
+        assert.equal(own.status, 0);
+        assert.equal(denyText(host, own), null);
+      }
+    });
+
+    // #1448: Pi (and OMP, OpenCode) run the hook in Bun, whose process.version is its node-compat string (Bun 1.3.14 says
+    // v24.3.0). The in-process hook runs on Bun, not on that Node, so the Node gate must not fire there.
+    if (INPROC.has(host)) test(`[#1448] ${host}: on Bun (node-compat v24.3.0) the hook has no NODE_TOO_OLD`, () => {
+      const pre = join(root, "fake-bun-1448.cjs");
+      writeFileSync(pre, "Object.defineProperty(process, 'version', { value: 'v24.3.0' }); Object.defineProperty(process.versions, 'bun', { value: '1.3.14', enumerable: true });");
+      for (const tool of [h.own, h.safe, h.shell]) {
+        const r = run(host, h.pay(tool, tool === h.shell ? CMD : { code: "1" }), { preload: pre });
+        const reason = denyText(host, r) ?? "";
+        assert.ok(!reason.includes("NODE_TOO_OLD") && !r.stderr.includes("NODE_TOO_OLD") && !r.stderr.includes("needs Node 24.15.0"), `${host}/${tool} must not gate Bun on its node-compat version: ${(reason + r.stderr).slice(0, 300)}`);
+        assert.equal(logLines(r.home).some((l) => l.stage === "node"), false, `${host}/${tool} no node-stage line in hook-errors.log`);
+      }
     });
 
     test(`[D-HNE-GUARD-1] ${host}: unreadable stdin is logged and answered with exit 0`, () => {
@@ -2180,7 +3730,7 @@ describe("PRD-v2 section 10: saving decision per host (ADR-0020)", () => {
   // the ctx tool on PreToolUse everywhere else. One effect per host, no fallback.
   const SAVING = {
     "claude-code": "R", codex: "D", gemini: "R", qwen: "D", "copilot-cli": "R",
-    vscode: "D", kiro: "D", zcode: "D", pi: "R", opencode: "D",
+    vscode: "D", kiro: "D", zcode: "D", pi: "R", opencode: "R", omp: "R", // omp R: Pi tool_result rewrite (ADR-0026); opencode R: D-R54-OC-REPLACE-1 (#1347)
   };
   // D-M3-F-9: a hook or detached write keeps its DB handle open by design (A21), and Windows cannot delete
   // an open file, so temp cleanup there is best-effort. The assertions are unchanged.
@@ -2360,6 +3910,24 @@ describe("PRD-v2 section 10: saving on live payload shapes", () => {
     assert.ok(text.includes("ctx_search("));
   });
 
+  // #1450: "pi: skill-load exemption is case-sensitive; hosts registering the skill tool as lowercase `skill` get an
+  // 800 B digest for every skill over 4 KB". A pi host (DSH via pi2dsh) registers `name: "skill"`; the pi adapter maps
+  // it to the canonical Skill (D-1404-SKILL-LOAD-1), so the load reaches the model whole. A bash result still replaces.
+  test("#1450: a pi tool_result of a lowercase `skill` load over the trigger reaches the model whole; bash still replaces", async (t) => {
+    const { repo, big } = sandbox(t);
+    const { handlers, ctx } = await piHandlers(repo);
+    const body = "# Skill: dsh-pre-push-checks\n" + big;
+    assert.ok(Buffer.byteLength(body) > REPLACE_TRIGGER_BYTES);
+    const input = { name: "dsh-pre-push-checks" };
+    const skill = await handlers.tool_result({ type: "tool_result", toolCallId: "c1450s", toolName: "skill", input,
+      content: [{ type: "text", text: body }], isError: false, details: undefined }, ctx);
+    assert.equal(skill, undefined, "the skill body is left as the host made it");
+    const shell = await handlers.tool_result({ type: "tool_result", toolCallId: "c1450b", toolName: "bash", input: { command: "cat skill.md" },
+      content: [{ type: "text", text: body }], isError: false, details: undefined }, ctx);
+    assert.ok(shell !== undefined && shell.content[0].text.includes("ctx_search("), "a bash output of the same size still gets the pointer");
+    assert.ok(Buffer.byteLength(shell.content[0].text) < Buffer.byteLength(body) / 2, "savings stay: bash output shrinks");
+  });
+
   // D-R41-READ-OFFSET-1 (#1314): every replace host's own bounded read reaches the model whole. Payloads: pi 1.4.0 read
   // {path, offset, limit}; gemini-cli 0.65.0 read_file {file_path, offset, limit}; copilot-cli view {path, view_range}.
   test("pi tool_result of a bounded `read` (offset/limit) is not replaced (#1314)", async (t) => {
@@ -2369,6 +3937,134 @@ describe("PRD-v2 section 10: saving on live payload shapes", () => {
     const r = await handlers.tool_result({ type: "tool_result", toolCallId: "c3", toolName: "read", input,
       content: [{ type: "text", text: big }], isError: false, details: undefined }, ctx);
     assert.equal(r, undefined);
+  });
+
+  // #1392: OMP 18.21.0 read has `path` only, with the line range inline (src/tools/read.ts:899-901, read-selector.ts
+  // parseSel: :N, :N-M, :N+K, :N-, :-N, comma lists, :raw before or after). A ranged path is the user's own window
+  // (D-R41-READ-OFFSET-1); a path with no range (bare, :raw alone, a drive letter) is a full read and stays replaced.
+  async function ompHandlers(repo) {
+    const { hostExtension } = await import("../src/entries/pi.ts");
+    const handlers = {};
+    hostExtension({ on: (e, h) => { handlers[e] = h; }, registerTool: () => {} }, "omp");
+    const ctx = { cwd: repo, sessionManager: { getSessionId: () => "o1" } };
+    await handlers.before_agent_start({ systemPrompt: ["base"] }, ctx);
+    return { handlers, ctx };
+  }
+
+  test("omp tool_result of a `read` with a line range in the path is not replaced (#1392)", async (t) => {
+    const { repo, big } = sandbox(t);
+    const { handlers, ctx } = await ompHandlers(repo);
+    const ranged = ["logs/app.log:50-120", "logs/app.log:50+40", "logs/app.log:50", "logs/app.log:50-", "logs/app.log:-60",
+      "logs/app.log:5-16,960-973", "logs/app.log:2-4:raw", "logs/app.log:raw:2-4", "D:/x/app.log:50-120"];
+    const whole = [];
+    for (const p of ranged) {
+      const r = await handlers.tool_result({ type: "tool_result", toolCallId: "r-" + p, toolName: "read", input: { path: p },
+        content: [{ type: "text", text: big }], isError: false, details: undefined }, ctx);
+      if (r === undefined) whole.push(p);
+    }
+    assert.deepEqual(whole, ranged, "every ranged read reaches the model whole");
+  });
+
+  test("omp tool_result of a full `read` (no range in the path) is still replaced (#1392)", async (t) => {
+    const { repo, big } = sandbox(t);
+    const { handlers, ctx } = await ompHandlers(repo);
+    for (const p of ["logs/app.log", "logs/app.log:raw", "D:/x/app.log", "D:\\x\\app.log", "logs/app.log:img", "logs/v1:2/app.log"]) {
+      const r = await handlers.tool_result({ type: "tool_result", toolCallId: "f-" + p, toolName: "read", input: { path: p },
+        content: [{ type: "text", text: big }], isError: false, details: undefined }, ctx);
+      assert.ok(r !== undefined, p + " is replaced");
+      assert.ok(Buffer.byteLength(r.content[0].text) < Buffer.byteLength(big) / 2, p + ": replaced text is under half the raw output");
+    }
+  });
+
+  // #1444: omp spills a long bash output to its own artifact store and tells the model to `read local://N.log` for the
+  // full text; omp pages that read at 300 lines itself. That host read reaches the model whole on the omp row only
+  // (like D-R48-OWN-FILE-1 and D-1404-SKILL-LOAD-1); the bash call that wrote the spill still gets the pointer.
+  test("omp tool_result of a `read` of its own local:// spill reaches the model whole; bash still replaces (#1444)", async (t) => {
+    const { repo, big } = sandbox(t);
+    const { handlers, ctx } = await ompHandlers(repo);
+    const replaced = [];
+    for (const p of ["local://9.log", "local://12.log"]) {
+      const r = await handlers.tool_result({ type: "tool_result", toolCallId: "l-" + p, toolName: "read", input: { path: p },
+        content: [{ type: "text", text: big }], isError: false, details: undefined }, ctx);
+      if (r !== undefined) replaced.push(p);
+    }
+    assert.deepEqual(replaced, [], "an omp local:// spill read reaches the model whole");
+    const b = await handlers.tool_result({ type: "tool_result", toolCallId: "b-1444", toolName: "bash", input: { command: "cat logs/app.log" },
+      content: [{ type: "text", text: big }], isError: false, details: undefined }, ctx);
+    assert.ok(b !== undefined && Buffer.byteLength(b.content[0].text) < Buffer.byteLength(big) / 2, "the bash call is still replaced");
+  });
+
+  test("pi tool_result of a `read` of a local:// path is still replaced: the rule is on the omp row only (#1444)", async (t) => {
+    const { repo, big } = sandbox(t);
+    const { hostExtension } = await import("../src/entries/pi.ts");
+    const handlers = {};
+    hostExtension({ on: (e, h) => { handlers[e] = h; }, registerTool: () => {} }, "pi");
+    const ctx = { cwd: repo, sessionManager: { getSessionId: () => "p1444" } };
+    await handlers.before_agent_start({ systemPrompt: ["base"] }, ctx);
+    const r = await handlers.tool_result({ type: "tool_result", toolCallId: "pl-1", toolName: "read", input: { path: "local://9.log" },
+      content: [{ type: "text", text: big }], isError: false, details: undefined }, ctx);
+    assert.ok(r !== undefined && Buffer.byteLength(r.content[0].text) < Buffer.byteLength(big) / 2, "pi local:// read is replaced");
+  });
+
+  // D-0027-LOSTBET-1 case b on the omp row (#1446): a ranged read written in the path (D-1392-OMP-RANGE-1) after a
+  // replaced full read of the same file is a lost bet, the same as an offset/limit read. The next full read of that
+  // file in the session passes whole up to OUTPUT_CAP. Repro on main 285ae98b and npm 2.2.6: it was replaced again.
+  test("omp: a ranged `read` (path:N-M) after a replaced full read marks the lost bet; the next full read passes whole (#1446)", async (t) => {
+    const { repo } = sandbox(t);
+    let big = "";
+    for (let i = 0; Buffer.byteLength(big) < REPLACE_TRIGGER_BYTES * 2; i++) big += "line " + i + " notes rule text alpha beta gamma\n";
+    assert.ok(Buffer.byteLength(big) > REPLACE_TRIGGER_BYTES && Buffer.byteLength(big) <= OUTPUT_CAP, "the file is a replace candidate under OUTPUT_CAP");
+    writeFileSync(path.join(repo, "logs", "notes.md"), big);
+    const { handlers, ctx } = await ompHandlers(repo);
+    const read = (id, p) => handlers.tool_result({ type: "tool_result", toolCallId: id, toolName: "read", input: { path: p },
+      content: [{ type: "text", text: big }], isError: false, details: undefined }, ctx);
+    assert.ok((await read("lb1", "logs/notes.md")) !== undefined, "the first full read is a bet: replaced");
+    assert.equal(await read("lb2", "logs/notes.md:1-120"), undefined, "the ranged read reaches the model whole (D-1392-OMP-RANGE-1)");
+    assert.equal(await read("lb3", "logs/notes.md"), undefined, "the bet on logs/notes.md was lost: the next full read passes whole");
+  });
+
+  // #1507 (@dennisme, ADR-0027 D3 and FR5, D-0027-LOSTBET-1 case a): the issue's own flow on the pi and omp entries. A
+  // whole `read` of a relative path is replaced; the agent calls the registered ctx_search tool with the call the stub
+  // names (queries:[""] in order) and gets the whole file back; the file changes; the next whole read of it in the
+  // session passes whole. Repro on npm 2.2.18 and main d3cd0761 (tickets r136-1507): it was replaced again.
+  test("pi and omp: an ordered ctx_search read-back of a replaced whole `read` marks the file; the next whole read passes whole (#1507)", async (t) => {
+    const { repo } = sandbox(t);
+    let big = "";
+    for (let i = 0; Buffer.byteLength(big) < REPLACE_TRIGGER_BYTES * 2; i++) big += "row " + i + " read-back payload alpha beta gamma\n";
+    assert.ok(Buffer.byteLength(big) > REPLACE_TRIGGER_BYTES && Buffer.byteLength(big) <= OUTPUT_CAP, "the file is a replace candidate under OUTPUT_CAP");
+    const { hostExtension } = await import("../src/entries/pi.ts");
+    const got = {};
+    for (const agent of ["pi", "omp"]) {
+      const file = path.join("logs", "big-" + agent + ".txt");
+      writeFileSync(path.join(repo, file), big);
+      const handlers = {};
+      const tools = {};
+      hostExtension({ on: (e, h) => { handlers[e] = h; }, registerTool: (tool) => { tools[tool.name] = tool; } }, agent);
+      assert.equal(typeof tools.ctx_search?.execute, "function", agent + ": the entry registers ctx_search");
+      const ctx = { cwd: repo, sessionManager: { getSessionId: () => "s-1507-" + agent } };
+      const read = async (id) => {
+        const input = { path: file };
+        await handlers.tool_call({ type: "tool_call", toolCallId: id, toolName: "read", input }, ctx);
+        const text = readFileSync(path.join(repo, file), "utf8");
+        return handlers.tool_result({ type: "tool_result", toolCallId: id, toolName: "read", input, content: [{ type: "text", text }], isError: false, details: undefined }, ctx);
+      };
+      await handlers.before_agent_start({ systemPrompt: agent === "omp" ? ["base"] : "base", prompt: "Read the file in full" }, ctx);
+      const first = await read("functions.read:1");
+      assert.ok(first !== undefined && Buffer.byteLength(first.content[0].text) < Buffer.byteLength(big) / 2, agent + ": the first whole read is a bet: replaced");
+      const line = first.content[0].text.split("\n").find((l) => l.includes('ctx_search({queries:[""], source:'));
+      assert.ok(line !== undefined, agent + ": the stub names the ordered read: " + first.content[0].text.slice(-300));
+      const at = line.indexOf("source:") + 8;
+      const back = await tools.ctx_search.execute("functions.ctx_search:2", { queries: [""], source: line.slice(at, line.indexOf('"', at)) }, undefined);
+      const reply = back.content[0].text;
+      const stored = Buffer.byteLength(big) - 1; // the chunker keeps no final line end (D-1372-ORDERED-READ-1)
+      assert.ok(reply.startsWith("Source ") && reply.includes(" in order, bytes 0-" + stored + " of " + stored + ":"), agent + ": the read-back gives the whole file: " + reply.slice(0, 200));
+      await handlers.agent_end?.({}, ctx);
+      appendFileSync(path.join(repo, file), "END2\n");
+      await handlers.before_agent_start({ systemPrompt: agent === "omp" ? ["base"] : "base", prompt: "read it again" }, ctx);
+      const second = await read("functions.read:4");
+      got[agent] = second === undefined ? "whole" : "cut " + Buffer.byteLength(second.content[0].text) + " B";
+    }
+    assert.deepEqual(got, { pi: "whole", omp: "whole" }, "the bet on the file was lost in the session: the next whole read passes whole");
   });
 
   test("gemini AfterTool of a bounded read_file (offset/limit) is not replaced (#1314)", async (t) => {
@@ -2459,7 +4155,7 @@ describe("PRD-v2 section 10: saving on live payload shapes", () => {
       tool_input: { command: "cat logs/app.log" }, tool_response: { llmContent: big, returnDisplay: big } }, env);
     const reason = JSON.parse(out.stdout).reason;
     const hl = reason.slice(reason.lastIndexOf("\n") + 1);
-    assert.ok(hl.startsWith("mcp_context-mode_ctx_search({queries:["), hl);
+    assert.ok(hl.startsWith("Cut, ") && hl.includes(" B. Call mcp_context-mode_ctx_search({queries:["), hl);
     const queries = JSON.parse(hl.slice(hl.indexOf("queries:") + 8, hl.indexOf("], source:") + 1));
     const source = JSON.parse(hl.slice(hl.indexOf("source:") + 7, hl.indexOf("})")));
     const project = resolveProject("gemini", { env, argv: [], cwd: repo });
@@ -2655,7 +4351,7 @@ describe("PRD-v2 section 10: hint throttle", { concurrency: CONC }, () => {
 // serial: tests set process.env.HOME and REQUIRE_SECURITY_ENV
 describe("PRD-v2 section 10: host tool names in hook output", () => {
   // Hook texts name tools the way the host calls them: row.toolNamePrefix + ctx_*. A bare ctx_search on Gemini
-  // (mcp_context-mode_ctx_search) names a tool the model cannot call. Covers the 10 hosts and every hook text
+  // (mcp_context-mode_ctx_search) names a tool the model cannot call. Covers the 11 hosts and every hook text
   // that names a tool: Read deny, parse-error deny, policy-unreadable deny, the replace handle line, the
   // compact state block and the pointer line. DEVIATIONS D-HL-NAMES-1.
   function rmTemp(dir) {
@@ -2681,12 +4377,12 @@ describe("PRD-v2 section 10: host tool names in hook output", () => {
     event: "PreToolUse", agent: row.id, sessionId: "s1", cwd, tool: { name, canonicalName, input },
   });
 
-  test("all 10 hosts: the Read deny names <prefix>ctx_execute", () => {
+  test("all 11 hosts: the Read deny names <prefix>ctx_execute", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "cm-names-"));
     try {
       const big = path.join(dir, "big.log");
       writeFileSync(big, "x".repeat(300 * 1024));
-      assert.equal(ADAPTERS.length, 10);
+      assert.equal(ADAPTERS.length, 11); // ADR-0026 T18: omp is the 11th row
       for (const row of ADAPTERS) {
         const d = decide(ev(row, dir, "Read", "Read", { file_path: big }), row, []);
         assert.equal(d.kind, "deny", row.id);
@@ -2699,7 +4395,7 @@ describe("PRD-v2 section 10: host tool names in hook output", () => {
     }
   });
 
-  test("all 10 hosts: parse-error and policy-unreadable denies name <prefix>ctx_*", () => {
+  test("all 11 hosts: parse-error and policy-unreadable denies name <prefix>ctx_*", () => {
     const old = process.env[REQUIRE_SECURITY_ENV];
     try {
       for (const row of ADAPTERS) {
@@ -2722,8 +4418,8 @@ describe("PRD-v2 section 10: host tool names in hook output", () => {
   test("REPLACE_HANDLE_LINE and renderState take the host prefix; the intent is never rewritten", () => {
     const p = "mcp_context-mode_";
     const line = REPLACE_HANDLE_LINE("grep ctx_search notes", "s1", 9, p);
-    assert.equal(line, p + 'ctx_search({queries:["grep ctx_search notes"], source:"s1"}) searches the whole output (9 B).');
-    assert.equal(REPLACE_HANDLE_LINE("q", "s1", 9), 'ctx_search({queries:["q"], source:"s1"}) searches the whole output (9 B).');
+    assert.equal(line, "Cut, 9 B. Call " + p + 'ctx_search({queries:["grep ctx_search notes"], source:"s1"}) ([""] in order)');
+    assert.equal(REPLACE_HANDLE_LINE("q", "s1", 9), 'Cut, 9 B. Call ctx_search({queries:["q"], source:"s1"}) ([""] in order)');
     const rows = [{
       seq: 1, session_id: "s1", worktree: "/w", agent: "gemini", kind: "prompt", tool: null, key: null, path: null, ok: 1,
       exit_code: null, bytes: 0, body: "fix the login test", turn: 1, sandbox_bytes: 0, returned_bytes: 0, created_at: 0, accessed_at: 0,
@@ -2863,8 +4559,11 @@ describe("PRD-v2 section 10: usage rows", () => {
   });
 
   test("[M5] usage/no-project-fails-open-with-no-row", async () => {
-    const out = await handleHook("opencode", { type: "step-finish", sessionID: "s-usage-4", turn: 1 }, env);
+    const { label, stderr, ...out } = await handleHook("opencode", { type: "step-finish", sessionID: "s-usage-4", turn: 1 }, env);
     assert.deepEqual(out, { stdout: "", exitCode: 0 });
+    // D-1477-INPROC-STDERR-1: in process, the failure line rides on the output for the host channel, not on process.stderr.
+    assert.equal(label, "NO_PROJECT");
+    assert.ok(stderr.startsWith("hooks: no project: NO_PROJECT"), stderr);
     await new Promise((r) => setTimeout(r, 100));
     assert.equal(costRows("s-usage-4").length, 0);
   });

@@ -1,14 +1,15 @@
 // src/setup/registry.ts
 // ADR-0019 section 3: one check registry, built from src/adapters/table.ts, shared by setup, doctor and upgrade.
 // Every write path is absolute and listed; every command is absolute node + absolute bundle file (never npx).
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 
 import { ADAPTERS, getAdapter } from "../adapters/table.ts";
-import { AGENT_HOME_DIR, CLAUDE_MARKETPLACE_NAME, HOST_NODE_COMMAND, HOST_PLUGINS_DIR_NAME, INSTALLED_PLUGINS_FILE, MCP_ENV_FIELD, OPENCODE_BASE_CONFIG_FILE, OWN_MCP_ENTRY, SERVER_KEY, SETUP_BACKUP_DIR_NAME, TOOL_ORDER } from "../core/contracts/constants.ts";
+import { AGENT_HOME_DIR, CLAUDE_MARKETPLACE_NAME, CLAUDE_MARKETPLACES_KEY, KNOWN_MARKETPLACES_FILE, SETTINGS_FILE, PLUGIN_MARKETPLACE_NAME, HOST_NODE_COMMAND, HOST_PLUGINS_DIR_NAME, INSTALLED_PLUGINS_FILE, MCP_ENV_FIELD, OPENCODE_BASE_CONFIG_FILE, OWN_MCP_ENTRY, SERVER_KEY, SETUP_BACKUP_DIR_NAME, TOOL_ORDER } from "../core/contracts/constants.ts";
 import type { AgentId, AdapterRow, HostConfigFormat } from "../core/contracts/types.ts";
-import { claudeDirOf, claudeProfileEnv, copilotDirOf, geminiDirOf, kiroDirOf, opencodeDirOf, ownMcpFileOf } from "../core/project/config-dir.ts";
-import { ownMcpValue } from "../core/ops/host-config.ts";
+import { claudeDirOf, claudeProfileEnv, copilotDirOf, geminiDirOf, kiroDirOf, opencodeCacheDirOf, opencodeDirOf, ownMcpFileOf } from "../core/project/config-dir.ts";
+import { opencodeConfigFile, ownMcpValue } from "../core/ops/host-config.ts";
+import { ompImportFiles } from "../core/ops/omp-import.ts";
 import { HOOK_SHAPES, type JsonObject } from "./hook-shapes.ts";
 
 export const SERVER_BUNDLE = "server.mjs";
@@ -26,7 +27,9 @@ export const INSTRUCTION_FILES: readonly string[] = Object.freeze([
   "CLAUDE.md", "AGENTS.md", "AGENTS.override.md", "GEMINI.md", "QWEN.md", "copilot-instructions.md", "KIRO.md",
 ]);
 
-export interface SetupContext { home: string; pkgDir: string; env: Record<string, string | undefined>; platform?: NodeJS.Platform; }
+export interface SetupContext { home: string; pkgDir: string; env: Record<string, string | undefined>; platform?: NodeJS.Platform;
+  /** D-R54-OC-PLUGINS-DIR-1: the project OpenCode runs in (its .opencode/plugins dir loads plugins too); default process.cwd(). */
+  cwd?: string; }
 
 /** A config file setup edits itself: the exact diff is known before apply. */
 export interface ConfigTarget {
@@ -46,7 +49,7 @@ export interface HookFile { file: string; mode: "rewrite" | "drop"; }
  *  ships the hooks (claude-code, gemini, qwen, pi through its CLI install). */
 export type HookInstall =
   | { kind: "file"; file: string; shape: JsonObject; command: string; trust?: string }
-  | { kind: "plugin-list"; file: string; key: readonly string[]; entry: string }
+  | { kind: "plugin-list"; file: string; key: readonly string[]; entry: string; worktree: string; cache: string } // cache: OpenCode's cache dir (D-1494-OC119-BARE-NATIVE-1)
   | { kind: "package"; via: string };
 
 /** ADR-0020: the one skill channel. dir = setup writes <dir>/<name>/SKILL.md rendered with the agent's tool name
@@ -102,7 +105,10 @@ function skillDirPrefixes(dirPath: string): string[] {
 
 export interface HostCopy { host: string; bin: string; plugin: string; file: string; refresh: string[]; /** #1338: the host command that fetches the marketplace's newest listing; `plugin update` reads that listing, so it runs first. */ marketplace: string[]; /** #1338: env words (CLAUDE_CONFIG_DIR=...) that point a copied command at the profile setup found; "" for the default profile. */ profile: string; /** D-CC-HOOKS-RUN-1: the host command that enables a listed but disabled plugin (its hooks run only when enabled). */ enable: string[]; }
 
-export interface CliPlan { bin: string; install: string[][]; remove: string[][]; input?: string; }
+export interface CliPlan { bin: string; install: string[][]; remove: string[][]; input?: string;
+  /** #1519 D-1519-CC-MARKET-UNDO-1: the host command that undoes one install command, read just before that command runs
+   *  and recorded right after it passes; none: that command leaves nothing to undo. */
+  undoOf?: (args: readonly string[]) => string[] | undefined; }
 
 export interface CheckRow {
   id: AgentId;
@@ -111,7 +117,8 @@ export interface CheckRow {
   hookCommand?: string[];
   config?: ConfigTarget;
   cli?: CliPlan;
-  listCommand?: { bin: string; args: string[] };
+  /** reader "codex-mcp-get": the answer is `codex mcp get <name> --json` (D-1413-CODEX-LIST-1); else a list that names us. */
+  listCommand?: { bin: string; args: string[]; reader?: "codex-mcp-get" };
   /** D-US-1: the host runs a copy of the package; `file` records the copied version, `refresh` (run with `bin`) renews it. */
   copy?: HostCopy;
   hookFiles: HookFile[];
@@ -148,7 +155,8 @@ function extensionPlugin(bin: string, id: AgentId): NativePlugin {
 }
 
 const NATIVE_PLUGIN: Partial<Record<AgentId, NativePlugin>> = {
-  codex: { bin: "codex", args: ["plugin", "list", "--json"], plugin: PLUGIN_ID, hooksVia: ".codex-plugin", skillsVia: path.join("codex", SKILLS_DIR_NAME), format: "codex-json", hookTrust: true },
+  // D-1427-CODEX-PLUGIN-SCOPE-1: scoped to our marketplace, the list does not wait on every other marketplace (codex 0.156.1+).
+  codex: { bin: "codex", args: ["plugin", "list", "--json", "--marketplace", PLUGIN_MARKETPLACE_NAME], plugin: PLUGIN_ID, hooksVia: ".codex-plugin", skillsVia: path.join("codex", SKILLS_DIR_NAME), format: "codex-json", hookTrust: true },
   qwen: extensionPlugin("qwen", "qwen"),
   gemini: extensionPlugin("gemini", "gemini"),
   // D-R44-ZCODE-NATIVE-1 (host audit zcode-1/2): `zcode plugins install context-mode@context-mode` lists as JSON; ZCode loads
@@ -181,6 +189,10 @@ export function stableNodePath(execPath: string, fs: NodePathFs = REAL_FS): stri
   }
   return execPath;
 }
+
+/** Agents whose Windows hook shell may be PowerShell: their written hook line starts with bare `node`
+ *  (D-C166-WIN-FIRE-1 codex, D-R44-QWEN-WIN-1 qwen, D-1375-COPILOT-WIN-1 copilot-cli and vscode). */
+const BARE_NODE_ON_WINDOWS: readonly AgentId[] = ["codex", "qwen", "copilot-cli", "vscode"];
 
 /** The node setup writes into host configs (D-STABLE-NODE-1). */
 export const SETUP_NODE = stableNodePath(process.execPath);
@@ -222,26 +234,59 @@ function configFor(ctx: SetupContext, id: AgentId): ConfigTarget | undefined {
   }
   if (id === "opencode") { // docs/install/opencode.md: a local MCP entry in opencode.json
     return {
-      file: path.join(opencodeDirOf(ctx.env, ctx.home), OPENCODE_BASE_CONFIG_FILE), format: "jsonc", key: ["mcp", SERVER_KEY],
+      file: opencodeFile(ctx), format: "jsonc", key: ["mcp", SERVER_KEY],
       value: { type: "local", command: [node, server, flag, agent], enabled: true },
     };
   }
   return undefined;
 }
 
+/** D-WIN-OPENCODE-DIR-1, D-R133-OC-JSONC-1 (#1497): OpenCode reads opencode.jsonc too; setup writes the opencode.jsonc
+ *  that is there (it keeps its comments), else opencode.json, the same pick as readHostConfig (#849). */
+const opencodeJson = (ctx: SetupContext): string => path.join(opencodeDirOf(ctx.env, ctx.home), OPENCODE_BASE_CONFIG_FILE);
+const opencodeFile = (ctx: SetupContext): string => opencodeConfigFile(opencodeJson(ctx));
+
 function cliFor(ctx: SetupContext, id: AgentId): CliPlan | undefined {
   const s = serverCmd(ctx, id);
   switch (id) {
     case "claude-code":
-      return { bin: "claude", install: [["plugin", "marketplace", "add", ctx.pkgDir], ["plugin", "install", CLAUDE_PLUGIN_ID]], remove: [["plugin", "uninstall", CLAUDE_PLUGIN_ID]] };
+      return { bin: "claude", install: [["plugin", "marketplace", "add", ctx.pkgDir], ["plugin", "install", CLAUDE_PLUGIN_ID]], remove: [["plugin", "uninstall", CLAUDE_PLUGIN_ID]],
+        undoOf: (args) => (args[1] === "marketplace" ? claudeMarketplaceUndo(ctx) : undefined) };
     // D-INST-1: `extensions install <dir>` waits on a trust prompt even with --consent; `link` does not (ADR-0019 section 3).
     // Qwen has no consent flag, so its risk prompt gets `y` on stdin.
     case "gemini": return { bin: "gemini", install: [["extensions", "link", ctx.pkgDir, "--consent"]], remove: [["extensions", "uninstall", SERVER_KEY]] };
     case "qwen": return { bin: "qwen", install: [["extensions", "link", ctx.pkgDir]], remove: [["extensions", "uninstall", SERVER_KEY]], input: "y\n" };
     case "copilot-cli": return { bin: "copilot", install: [["mcp", "add", SERVER_KEY, "--", ...s]], remove: [["mcp", "remove", SERVER_KEY]] };
     case "pi": return { bin: "pi", install: [["install", ctx.pkgDir]], remove: [["remove", ctx.pkgDir]] };
+    // ADR-0026 decision 4: OMP installs from its own plugin store by name (T23, T24).
+    case "omp": return { bin: "omp", install: [["plugin", "install", SERVER_KEY]], remove: [["plugin", "uninstall", SERVER_KEY]] };
     default: return undefined;
   }
+}
+
+/** #1519 D-1519-CC-MARKET-UNDO-1: `claude plugin marketplace add <pkgDir>` adds the context-mode marketplace, or points the
+ *  user's one at pkgDir ("To undo, add the previous source again"). Its undo, read before it runs, with the host's own
+ *  commands: no context-mode marketplace -> remove it; another source -> add that source again; the same source, or one
+ *  setup cannot name as an add argument -> nothing (the user's marketplace is never removed). */
+function claudeMarketplaceUndo(ctx: SetupContext): string[] | undefined {
+  const dir = claudeDirOf(ctx.env, ctx.home);
+  const read = (file: string): Record<string, unknown> | null | undefined => { // undefined: no file; null: a file setup cannot read
+    if (!existsSync(file)) return undefined;
+    try { const v = JSON.parse(readFileSync(file, "utf8")) as unknown; return v !== null && typeof v === "object" ? v as Record<string, unknown> : null; } catch { return null; }
+  };
+  const settings = read(path.join(dir, SETTINGS_FILE));
+  const known = read(path.join(dir, HOST_PLUGINS_DIR_NAME, KNOWN_MARKETPLACES_FILE));
+  if (settings === null || known === null) return undefined;
+  const extra = settings?.[CLAUDE_MARKETPLACES_KEY] as Record<string, unknown> | undefined;
+  const had = (extra?.[CLAUDE_MARKETPLACE_NAME] ?? known?.[CLAUDE_MARKETPLACE_NAME]) as { source?: Record<string, unknown> } | undefined;
+  if (had === undefined) return ["plugin", "marketplace", "remove", CLAUDE_MARKETPLACE_NAME];
+  const src = had?.source ?? {};
+  if (src.ref !== undefined || (src.source === "github" && src.path !== undefined)) return undefined; // no add argument holds these
+  const arg = src.source === "directory" || src.source === "file" ? src.path : src.source === "github" ? src.repo : src.source === "git" || src.source === "url" ? src.url : undefined;
+  if (typeof arg !== "string" || arg === "") return undefined;
+  const real = (p: string): string => { try { return realpathSync(p); } catch { return p; } };
+  if (arg === ctx.pkgDir || real(arg) === real(ctx.pkgDir)) return undefined;
+  return ["plugin", "marketplace", "add", arg];
 }
 
 /** D-US-1: Claude Code copies the plugin to ~/.claude/plugins/cache/<marketplace>/context-mode/<version> and records the
@@ -253,13 +298,16 @@ function copyFor(ctx: SetupContext, id: AgentId): HostCopy | undefined {
     marketplace: ["plugin", "marketplace", "update", CLAUDE_MARKETPLACE_NAME], profile: claudeProfileEnv(ctx.env, ctx.platform ?? process.platform) };
 }
 
-const LIST: Partial<Record<AgentId, { bin: string; args: string[] }>> = {
+const LIST: Partial<Record<AgentId, NonNullable<CheckRow["listCommand"]>>> = {
   "claude-code": { bin: "claude", args: ["plugin", "list"] },
-  codex: { bin: "codex", args: ["mcp", "list"] },
+  // D-1413-CODEX-LIST-1 (#1413): `mcp list` runs OAuth discovery (network, 5 s cap per server) and keyring reads for every
+  // server; `mcp get <name> --json` loads the same servers, plugin servers too, and looks up the exact name (no auth).
+  codex: { bin: "codex", args: ["mcp", "get", SERVER_KEY, "--json"], reader: "codex-mcp-get" },
   gemini: { bin: "gemini", args: ["extensions", "list"] },
   qwen: { bin: "qwen", args: ["extensions", "list"] },
   "copilot-cli": { bin: "copilot", args: ["mcp", "list"] },
   pi: { bin: "pi", args: ["list"] },
+  omp: { bin: "omp", args: ["plugin", "list"] }, // ADR-0026
   // D-HF-OPENCODE-LIST-1: --pure skips external plugins, so a fresh HOME does not wait on the @opencode-ai/plugin install.
   opencode: { bin: "opencode", args: ["mcp", "list", "--pure"] },
 };
@@ -287,7 +335,9 @@ function hookInstallFor(ctx: SetupContext, row: AdapterRow, command: string): Ho
     return { kind: "file", file, shape: shape(row, command), command };
   }
   if (row.id === "opencode") {
-    return { kind: "plugin-list", file: path.join(opencodeDirOf(ctx.env, ctx.home), OPENCODE_BASE_CONFIG_FILE), key: ["plugin"],
+    return { kind: "plugin-list", file: opencodeFile(ctx), key: ["plugin"],
+      worktree: ctx.cwd ?? process.cwd(), // D-R54-OC-PLUGINS-DIR-1: <project>/.opencode/plugins
+      cache: opencodeCacheDirOf(ctx.env, ctx.home), // D-1494-OC119-BARE-NATIVE-1: what the bare 1.19 entry loads
       entry: ctx.pkgDir }; // D-OC2-ENTRY-1: the package dir loads on OpenCode 1.19.5 and 2.2.x (2.x rejects a file path: "configured plugin path must be a directory"); the host turns an absolute or drive-letter path into a file URL itself (D-WIN-OCENTRY-1)
   }
   return { kind: "package", via: ch.path };
@@ -319,7 +369,9 @@ export function buildRegistry(ctx: SetupContext): CheckRow[] {
     // D-C166-WIN-FIRE-1: Codex 0.166 runs a hook through the session shell, PowerShell on Windows, and PowerShell reads a
     // leading quoted path as a string. A bare `node` word runs in sh, cmd.exe and PowerShell; the doctor still runs the absolute node.
     // D-R44-QWEN-WIN-1 (host audit qwen-3): Qwen spawns a hook through cmd.exe /d /s /c (ComSpec) or PowerShell, so the same bare word.
-    const bareNode = (id === "codex" || id === "qwen") && (ctx.platform ?? process.platform) === "win32";
+    // #1375 D-1375-COPILOT-WIN-1: the GitHub Copilot app runs the `command` field as `pwsh -NoProfile -Command` and skips the
+    // `powershell` field, so copilot-cli and vscode take the same bare word on Windows.
+    const bareNode = BARE_NODE_ON_WINDOWS.includes(id) && (ctx.platform ?? process.platform) === "win32";
     const hookCommand = bareNode ? [HOST_NODE_COMMAND, ...runCommand.slice(1)] : runCommand;
     const command = `${bareNode ? HOST_NODE_COMMAND : `"${hookCommand[0]}"`} "${hookCommand[1]}" ${AGENT_FLAG} ${id}`;
     const hookInstall = hookInstallFor(ctx, getAdapter(id), command);
@@ -331,6 +383,8 @@ export function buildRegistry(ctx: SetupContext): CheckRow[] {
       ...(hookInstall.kind === "package" ? [] : [hookInstall.file]),
       ...(hookInstall.kind === "file" && hookInstall.trust ? [hookInstall.trust] : []),
       ...(skillInstall.kind === "dir" ? skillInstall.files.map((f) => f.file) : []),
+      ...(id === "omp" ? [ompImportFiles(ctx.env, ctx.home).mcp] : []), // ADR-0026 decision 11: disabledServers, only when OMP imports us
+      ...(id === "opencode" ? [opencodeJson(ctx)] : []), // D-R133-OC-JSONC-1: own entries move from it into opencode.jsonc
     ];
     const out: CheckRow = {
       id, installMode: row.installMode, serverCommand: serverCmd(ctx, id), config, cli: cliFor(ctx, id),

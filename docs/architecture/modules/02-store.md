@@ -55,7 +55,7 @@ Steps:
 5. Run `git rev-parse --path-format=absolute --show-toplevel` with the same cwd for `worktree`; realpath it.
 6. Return `{ gitCommonDir, projectKey, worktree }`.
 
-Non-git dir (D-M7-NG-1, owner decision 2026-10-21): one fixed rule, not a fallback path. When no `.git` is found walking up from the project dir to the filesystem root, the project is `realpath(dir)`: `projectKey = sha256(realpath(dir))[0..PROJECT_KEY_HEX_LEN)`, `worktree = containmentRoot = realpath(dir)`, no git process runs. A nested non-git dir is its own project. The home dir and the filesystem root are projects too (no rule in this doc or ADR-0005 forbids it). `NO_GIT_DIR` stays only for a project dir that does not exist. The project source per agent (PRD §5) is unchanged.
+Non-git dir (D-M7-NG-1, owner decision 2026-10-21): one fixed rule, not a fallback path. When no `.git` is found walking up from the project dir to the filesystem root, the project is `realpath(dir)`: `projectKey = sha256(realpath(dir))[0..PROJECT_KEY_HEX_LEN)`, `worktree = containmentRoot = realpath(dir)`, no git process runs. A nested non-git dir is its own project. The home dir and the filesystem root are projects too (no rule in this doc or ADR-0005 forbids it). An absolute project dir that does not exist yet (Codex sends the workdir of `mkdir -p x && cd x`, #1409) counts as its nearest existing parent: the walk and the key start there (D-1409-MISSING-CWD-1). `NO_GIT_DIR` stays only when no dir up to the filesystem root exists, or for a relative name that does not exist. The project source per agent (PRD §5) is unchanged.
 
 Project source per agent (D-FU-PS-1, owner decision 2026-10-21, ADR-0001: one fixed order per agent, no runtime fallback path). `src.cwd` is the payload `cwd` on the hook path (`handleHook` step 3) and `process.cwd()` on the server path.
 
@@ -65,9 +65,9 @@ Project source per agent (D-FU-PS-1, owner decision 2026-10-21, ADR-0001: one fi
 | codex, copilot-cli, kiro | `arg:--agent+cwd` | `src.cwd` | `NO_PROJECT` |
 | vscode | `arg:workspaceFolder` | argv value after `--workspace-folder` | `NO_PROJECT` |
 | gemini, qwen, zcode, opencode | `spawn-cwd` | `src.cwd` | `NO_PROJECT` |
-| pi | `pi:ctx.cwd` | `src.piCwd` | `NO_PROJECT` |
+| pi, omp | `pi:ctx.cwd` | `src.piCwd` | `NO_PROJECT` |
 
-When `resolveProject` throws in `handleHook` step 3 (`NO_PROJECT`, or `NO_GIT_DIR` for a dir that does not exist), the hook answers allow and writes one stderr line `hooks: no project: <code> <message>`.
+When `resolveProject` throws in `handleHook` step 3 (`NO_PROJECT`, or `NO_GIT_DIR` when no dir up to the root exists), the hook answers allow and writes one stderr line `hooks: no project: <code> <message>`.
 
 E2E: GP7 (scope — identity shared per repo, two worktrees resolve the same `projectKey`). ADR-0017 `covers`: `src/core/project/`.
 
@@ -295,7 +295,7 @@ Steps:
 2. For each `projectKey` directory, acquire an exclusive lock scoped to that directory: open (or create) `<dir>/.cleanup.lock` with `O_CREAT | O_EXCL`-then-retry semantics is not used — instead, open `context.db` with `openDb`-equivalent access and run the live-PID check and the delete **inside the same `withWrite` transaction** (ADR-0002 decision 4: "the live-PID check runs inside the same transaction/lock as the delete itself, not as a separate step").
 3. Inside that transaction: call `listLiveOwners`. GP8 named case (DECISIONS-r9 V22, Q8 #1024): a live owner PID, whatever the age of `accessed_ts`, is never deleted — `ROLLBACK` (via returning early so `withWrite` commits a no-op) and skip this project. This is the whole rule; there is no separate age check when an owner is live.
 4. If `listLiveOwners` is empty: GP8's other named case — a dead PID (no live owner) with the project's most recent `accessed_ts` older than `PROJECT_DEAD_IDLE_DAYS` (14 days) is deleted. A dead PID whose project was touched inside that window is not deleted (skip this project, same as step 3). When both conditions hold (dead PID, past the window): `closeDb`, then delete the whole `<configDir>/projects/<projectKey>` directory (`context.db`, `-wal`, `-shm`, `owners/`) recursively.
-5. A project can never be deleted between step 3's check and step 4's delete because no other process can open a write transaction on the same file while this one holds `BEGIN IMMEDIATE` — step 3 and step 4 run in the same critical section, not two.
+5. D-SWEEP-REOPEN-1: the delete runs after `closeDb`, so after the lock is released, and a hook or a server can open the store in that gap (it takes no lock to open). So a project found dead is first renamed to `<projectKey>` + `PROJECT_SWEEP_ASIDE_INFIX` + pid (an open after the rename makes a new store under the key), then steps 3-4 run again on the renamed store, and the check also asks that no other connection has the store open (the last connection to close removes the `-wal` file, so a `-wal` file left after this one closes means another has it). Still dead: the renamed directory is deleted. Else it goes back under its key, with what was written there.
 6. Return the list of deleted `projectKey`s.
 
 Error cases:

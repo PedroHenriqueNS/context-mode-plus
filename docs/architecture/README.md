@@ -13,12 +13,12 @@ This is the map. Start here, then follow the links.
 
 | Doc | What it is |
 |---|---|
-| [`PRD-v2.md`](PRD-v2.md) | The product plan. |
+| [`PRD.md`](PRD.md) | The product plan. |
 | [`TECH-SPEC.md`](TECH-SPEC.md) | The build spec: test strategy, prompt delivery, tool names per agent, open spikes, decisions. |
 | `adr/0001`–`0019` | One decision each. Table below. |
-| [`docs/architecture/modules/`](impl/README.md) | Per-module implementation files for `src/`: exact paths, signatures, pseudocode, constants. Binding under ADR-0018. |
-| [`review/DECISIONS-r3.md`](review/DECISIONS-r3.md) | Owner answers to the round-3 open questions (Q1–Q24). |
-| [`review/DECISIONS-r4.md`](review/DECISIONS-r4.md) | Round-4 fixes, one row per root cause, merged from 4 reviewers. |
+| [`docs/architecture/modules/`](modules/README.md) | Per-module implementation files for `src/`: exact paths, signatures, pseudocode, constants. Binding under ADR-0018. |
+| [`review/DECISIONS-r3.md`](https://github.com/mksglu/context-mode/blob/274600e2ffab843e89c1dfa09b0d649e650c962f/docs/v2/review/DECISIONS-r3.md) | Owner answers to the round-3 open questions (Q1–Q24). |
+| [`review/DECISIONS-r4.md`](https://github.com/mksglu/context-mode/blob/274600e2ffab843e89c1dfa09b0d649e650c962f/docs/v2/review/DECISIONS-r4.md) | Round-4 fixes, one row per root cause, merged from 4 reviewers. |
 | `review/` (other files) | Round outputs: `REVIEW-r2/r3/r4a.md`, `BOTTLENECKS-r3/r4.md`, `ISSUE-OUTCOMES-r2/r3/r4.md`, `TEST-TRIAGE-r2.md`, `OWNER-QUESTIONS-r3/r4.md`, raw data under `review/out/`. |
 | `https://github.com/mksglu/context-mode/tree/274600e2ffab843e89c1dfa09b0d649e650c962f/tickets/spikes-r5/` | Spike write-ups: `S-NODE.md`, `S-TIMEOUT.md`, `ADR-0006-reprobe.md`. |
 | `review/agent-issue-intake/` | The issue form and the rules an AI agent must follow to file one (ADR-0014). Proposed, needs an explicit owner accept before it merges to `main`. |
@@ -47,6 +47,7 @@ This is the map. Start here, then follow the links.
 | 0018 | One architecture contract (`docs/architecture/modules/00-architecture.md`), one file per module; implementers follow `docs/architecture/modules/` file by file. | Accepted |
 | 0019 | One interactive `context-mode setup`; npm (`context-mode`, dist-tag `next`) is the user channel; the git `release` branch stays for the Claude Code marketplace. | Accepted |
 | 0025 | Stored source enters the `ctx_execute` sandbox (#1325); the open 2.1.4 blockers (#1321, #1322, #1323, #1324) and Copilot host audit rows ship in one patch. ADR and PRD in one file. | Proposed |
+| 0026 | OMP (oh-my-pi) is the 11th agent: it runs the Pi entry through `omp/index.js` and installs with `omp plugin install context-mode`. ADR and PRD in one file. | Accepted (2026-11-14) |
 
 ## 2a. Glossary
 
@@ -54,9 +55,9 @@ GS = global success gate (TECH-SPEC §1). G = gap row (TECH-SPEC §9). Q = DECIS
 
 GS6 = hook budget: `HOOK_P95_MS` 40, `HOOK_CPU_OVER_NODE_MS` 20, `HOOK_COMBINED_P95_MS` 60.
 
-## 3. Agents (10)
+## 3. Agents (11)
 
-Claude Code, Codex CLI, Gemini CLI, Qwen Code, Copilot CLI, VS Code Copilot, Kiro, ZCode, Pi, OpenCode 2.
+Claude Code, Codex CLI, Gemini CLI, Qwen Code, Copilot CLI, VS Code Copilot, Kiro, ZCode, Pi, OpenCode 2, OMP. OMP is the 11th agent (ADR-0026).
 
 ## 4. Tools (9) and skills (3)
 
